@@ -17,6 +17,9 @@ dotnet restore HealthcarePayments.sln --locked-mode                        # CI 
 dotnet build   HealthcarePayments.sln --configuration Release --no-restore -warnaserror
 dotnet format  HealthcarePayments.sln --verify-no-changes --no-restore     # CI gate
 dotnet test    HealthcarePayments.sln --configuration Release --no-build   # 25 tests
+dotnet test    HealthcarePayments.sln --configuration Release --no-build \
+  --collect:"XPlat Code Coverage" --settings coverlet.runsettings \
+  --results-directory TestResults                                          # CI coverage gate
 dotnet test    tests/Payments.Tests/Payments.Tests.csproj \
   --filter FullyQualifiedName~PaymentSagaAndPipeline                       # 6 saga/pipeline tests
 dotnet test    tests/Payments.Tests/Payments.Tests.csproj \
@@ -26,6 +29,7 @@ scripts/demo.sh                                                            # 200
 ```
 
 - CI runs `restore --locked-mode`, then `build --no-restore -warnaserror`, then `test --no-build`, so compile errors in `Payments.Api` (which the tests reference) block every gate.
+- Coverage uses `coverlet.runsettings`, which excludes `[GeneratedCode]` methods so the `[LoggerMessage]` partials do not dilute the 80% line-coverage floor (~95.7% measured).
 - Adding, removing, or upgrading a package requires `dotnet restore` to regenerate both lockfiles, or `--locked-mode` fails the build.
 - Only `src/Payments.Api` and `tests/Payments.Tests` are in the solution; a new project is invisible to CI until added to `HealthcarePayments.sln`.
 - Filter by class name (`PaymentSagaAndPipeline`); `~ClaimPaymentSaga` matches nothing.

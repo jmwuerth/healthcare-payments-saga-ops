@@ -84,6 +84,9 @@ dotnet restore HealthcarePayments.sln --locked-mode
 dotnet build   HealthcarePayments.sln --configuration Release --no-restore -warnaserror
 dotnet format  HealthcarePayments.sln --verify-no-changes --no-restore
 dotnet test    HealthcarePayments.sln --configuration Release --no-build
+dotnet test    HealthcarePayments.sln --configuration Release --no-build \
+  --collect:"XPlat Code Coverage" --settings coverlet.runsettings \
+  --results-directory TestResults
 cd frontend && npm ci && npx ng build
 scripts/demo.sh
 ```

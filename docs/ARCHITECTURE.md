@@ -80,7 +80,7 @@ flowchart LR
 | :--- | :--- | :--- |
 | **AI Guardrails** | `AGENTS.md` | Constrains OpenCode and Copilot to span-first hot paths, Saga+Outbox patterns, and OpenTelemetry `ActivitySource` tracing. |
 | **Segregation of Duties** | `.github/CODEOWNERS` | Requires `@jmwuerth` approval for changes to `/sql/`, `/Guardrails/`, `/AGENTS.md`, or `/.github/workflows/`. |
-| **Automated CI Gates** | `.github/workflows/ci-cd.yml` | Enforces `dotnet build -warnaserror`, `dotnet format --verify-no-changes`, an 80% line-coverage floor, and blocks PR merges if concurrency, compensation, replay, outbox-fencing or rate-limit tests fail. |
+| **Automated CI Gates** | `.github/workflows/ci-cd.yml` | Enforces `dotnet build -warnaserror`, `dotnet format --verify-no-changes`, an 80% line-coverage floor (source-generated `[LoggerMessage]` code excluded via `coverlet.runsettings`), and blocks PR merges if concurrency, compensation, replay, outbox-fencing or rate-limit tests fail. |
 | **Supply-Chain & Blast Radius** | `Directory.Packages.props`, `.github/workflows/` & `index.html` | Enforces `--locked-mode` SHA-512 lockfiles, `SecurityCodeScan`/`SonarAnalyzer` (`PrivateAssets="all"`), CodeQL, dependency review, CycloneDX SBOM generation, `GRANT EXECUTE`-only SQL RBAC, and strict browser CSP (`connect-src 'self'`). |
 
 ---
