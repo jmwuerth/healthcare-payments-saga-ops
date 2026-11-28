@@ -1,7 +1,9 @@
 // Saga Orchestrator (Reservation -> Clearinghouse Settlement -> Compensation)
 using System.Collections.Concurrent;
 using System.Diagnostics;
+using System.Text.Json;
 using Payments.Api.Guardrails;
+using Payments.Api.Outbox;
 using Payments.Api.Pipelines;
 using Polly.CircuitBreaker;
 
@@ -23,13 +25,19 @@ public sealed record SagaExecutionRecord(
 /// Step 1: Atomic Payer Liquidity Reservation (Idempotent by ClaimId)
 /// Step 2: Deterministic AI/Policy Risk Guardrail Check
 /// Step 3: External Clearinghouse ACH/RTP Settlement -> Executes Compensating Refund on Failure
+/// Every state transition also writes a transactional-outbox event, relayed by <see cref="OutboxRelayWorker"/>.
 /// </summary>
 public sealed class ClaimPaymentSagaOrchestrator(
     IPaymentLedgerStore ledgerStore,
     IClearinghouseGateway clearinghouse,
+    IOutboxStore outbox,
     ILogger<ClaimPaymentSagaOrchestrator> logger)
 {
     public static readonly ActivitySource Telemetry = new("COMPANYNAME.HealthcarePayments.Saga");
+
+    public const string FundsReservedEvent = "ClaimFundsReserved.v1";
+    public const string SettledEvent = "ClaimSettled.v1";
+    public const string CompensatedEvent = "ClaimCompensated.v1";
 
     private readonly ConcurrentDictionary<Guid, Lazy<Task<SagaExecutionRecord>>> _inFlight = new();
 
@@ -58,11 +66,17 @@ public sealed class ClaimPaymentSagaOrchestrator(
     private async Task<SagaExecutionRecord> ExecuteCoreAsync(ClaimPaymentCommand cmd, CancellationToken ct)
     {
         using var activity = Telemetry.StartActivity("ExecuteClaimPaymentSaga");
-        activity?.SetTag("claim.id", cmd.ClaimId);
-        activity?.SetTag("trace.id", cmd.TraceId);
+
+        // The W3C trace id is derived from the span, not trusted from the request body.
+        string traceId = activity?.TraceId.ToString() ?? cmd.TraceId;
+        var command = cmd with { TraceId = traceId };
+
+        activity?.SetTag("claim.id", command.ClaimId);
+        activity?.SetTag("payer.id", command.PayerId);
+        activity?.SetTag("claim.amount", command.Amount);
 
         // 1. Idempotency & Atomic Reservation inside Payer boundary
-        var reservation = await ledgerStore.TryReserveFundsAsync(cmd, ct);
+        var reservation = await ledgerStore.TryReserveFundsAsync(command, ct);
 
         // A previously settled claim is a pure replay: return the stored outcome without
         // re-running the guardrail or issuing a second ACH settlement.
@@ -72,72 +86,113 @@ public sealed class ClaimPaymentSagaOrchestrator(
             if (existing is not null)
             {
                 logger.LogInformation("Trace={TraceId} Claim={ClaimId} Saga={SagaId} replay of settled claim; returning existing record.",
-                    cmd.TraceId, cmd.ClaimId, reservation.SagaId);
+                    traceId, command.ClaimId, reservation.SagaId);
                 return existing;
             }
 
             logger.LogInformation("Trace={TraceId} Claim={ClaimId} Saga={SagaId} replay of settled claim.",
-                cmd.TraceId, cmd.ClaimId, reservation.SagaId);
-            return new SagaExecutionRecord(reservation.SagaId, cmd.ClaimId, cmd.Amount, SagaState.Settled, cmd.TraceId);
+                traceId, command.ClaimId, reservation.SagaId);
+            return new SagaExecutionRecord(reservation.SagaId, command.ClaimId, command.Amount, SagaState.Settled, traceId);
         }
 
         if (!reservation.Success)
         {
             logger.LogWarning("Trace={TraceId} Claim={ClaimId} rejected: {Reason}",
-                cmd.TraceId, cmd.ClaimId, reservation.Error);
-            return new SagaExecutionRecord(reservation.SagaId, cmd.ClaimId, cmd.Amount, reservation.CurrentState, cmd.TraceId, reservation.Error);
+                traceId, command.ClaimId, reservation.Error);
+            return new SagaExecutionRecord(reservation.SagaId, command.ClaimId, command.Amount, reservation.CurrentState, traceId, reservation.Error);
         }
 
+        var reserved = new SagaExecutionRecord(reservation.SagaId, command.ClaimId, command.Amount, SagaState.Reserved, traceId);
+        await EnqueueAsync(command.PayerId, reserved, FundsReservedEvent, ct);
+
         // 2. Deterministic AI/Compliance Invariant Guardrail
-        var audit = PaymentComplianceGuardrail.Validate(cmd);
+        var audit = PaymentComplianceGuardrail.Validate(command);
         if (!audit.IsCompliant)
         {
-            await ledgerStore.CompensateReservationAsync(reservation.SagaId, cmd.PayerId, cmd.Amount, ct);
             logger.LogWarning("Trace={TraceId} Claim={ClaimId} compensated due to compliance rule: {Reason}",
-                cmd.TraceId, cmd.ClaimId, audit.ViolationReason);
-            return new SagaExecutionRecord(reservation.SagaId, cmd.ClaimId, cmd.Amount, SagaState.Compensated, cmd.TraceId, audit.ViolationReason);
+                traceId, command.ClaimId, audit.ViolationReason);
+            return await CompensateAsync(reserved, command.PayerId, audit.ViolationReason ?? "Compliance violation", isTransient: false, ct);
         }
 
         // 3. External Clearinghouse Settlement (with Compensating Action on failure)
         bool settled;
         try
         {
-            settled = await clearinghouse.SettleAchAsync(reservation.SagaId, cmd.ProviderNpi, cmd.Amount, ct);
+            settled = await clearinghouse.SettleAchAsync(reservation.SagaId, command.ProviderNpi, command.Amount, ct);
         }
         catch (BrokenCircuitException ex)
         {
             // The ACH circuit is open: fail fast and release the semantic lock immediately.
-            await ledgerStore.CompensateReservationAsync(reservation.SagaId, cmd.PayerId, cmd.Amount, ct);
             logger.LogWarning(ex,
                 "Trace={TraceId} Claim={ClaimId} clearinghouse circuit open; compensating release executed.",
-                cmd.TraceId, cmd.ClaimId);
-            return new SagaExecutionRecord(reservation.SagaId, cmd.ClaimId, cmd.Amount, SagaState.Compensated,
-                cmd.TraceId, "Clearinghouse circuit open; reservation compensated", IsTransient: true);
+                traceId, command.ClaimId);
+            return await CompensateAsync(reserved, command.PayerId, "Clearinghouse circuit open; reservation compensated", isTransient: true, ct);
         }
 
         if (!settled)
         {
-            await ledgerStore.CompensateReservationAsync(reservation.SagaId, cmd.PayerId, cmd.Amount, ct);
             logger.LogError("Trace={TraceId} Claim={ClaimId} clearinghouse failed; compensating release executed.",
-                cmd.TraceId, cmd.ClaimId);
-            return new SagaExecutionRecord(reservation.SagaId, cmd.ClaimId, cmd.Amount, SagaState.Compensated, cmd.TraceId, "Clearinghouse settlement rejected");
+                traceId, command.ClaimId);
+            return await CompensateAsync(reserved, command.PayerId, "Clearinghouse settlement rejected", isTransient: false, ct);
         }
 
-        var settledRecord = new SagaExecutionRecord(reservation.SagaId, cmd.ClaimId, cmd.Amount, SagaState.Settled, cmd.TraceId);
+        var settledRecord = reserved with { State = SagaState.Settled };
         await ledgerStore.MarkSettledAsync(settledRecord, ct);
+        await EnqueueAsync(command.PayerId, settledRecord, SettledEvent, ct);
         logger.LogInformation("Trace={TraceId} Claim={ClaimId} Saga={SagaId} settled for ${Amount}",
-            cmd.TraceId, cmd.ClaimId, reservation.SagaId, cmd.Amount);
+            traceId, command.ClaimId, reservation.SagaId, command.Amount);
 
         return settledRecord;
+    }
+
+    private async Task<SagaExecutionRecord> CompensateAsync(
+        SagaExecutionRecord record,
+        Guid payerId,
+        string reason,
+        bool isTransient,
+        CancellationToken ct)
+    {
+        await ledgerStore.CompensateReservationAsync(record.SagaId, payerId, record.Amount, reason, isTransient, ct);
+
+        var compensated = record with
+        {
+            State = SagaState.Compensated,
+            FailureReason = reason,
+            IsTransient = isTransient
+        };
+
+        await EnqueueAsync(payerId, compensated, CompensatedEvent, ct);
+
+        return compensated;
+    }
+
+    private Task<OutboxMessage> EnqueueAsync(
+        Guid payerId,
+        SagaExecutionRecord record,
+        string eventType,
+        CancellationToken ct)
+    {
+        string payload = JsonSerializer.Serialize(new
+        {
+            sagaId = record.SagaId,
+            claimId = record.ClaimId,
+            payerId,
+            amount = record.Amount,
+            state = (int)record.State,
+            failureReason = record.FailureReason
+        });
+
+        return outbox.EnqueueAsync(record.ClaimId, eventType, payload, record.TraceId, ct);
     }
 }
 
 public interface IPaymentLedgerStore
 {
     Task<(bool Success, Guid SagaId, SagaState CurrentState, string? Error)> TryReserveFundsAsync(ClaimPaymentCommand cmd, CancellationToken ct);
-    Task CompensateReservationAsync(Guid sagaId, Guid payerId, decimal amount, CancellationToken ct);
+    Task CompensateReservationAsync(Guid sagaId, Guid payerId, decimal amount, string? reason, bool isTransient, CancellationToken ct);
     Task MarkSettledAsync(SagaExecutionRecord record, CancellationToken ct);
     Task<SagaExecutionRecord?> GetSettledRecordAsync(Guid sagaId, CancellationToken ct);
+    Task<SagaExecutionRecord?> GetSagaRecordAsync(Guid sagaId, CancellationToken ct);
 }
 
 public interface IClearinghouseGateway
@@ -151,6 +206,7 @@ public sealed class InMemoryPaymentLedgerStore : IPaymentLedgerStore
     private readonly ConcurrentDictionary<Guid, decimal> _balances = new();
     private readonly ConcurrentDictionary<Guid, Guid> _idempotencyIndex = new();
     private readonly ConcurrentDictionary<Guid, SagaState> _sagaStates = new();
+    private readonly ConcurrentDictionary<Guid, SagaExecutionRecord> _sagaRecords = new();
     private readonly ConcurrentDictionary<Guid, SagaExecutionRecord> _settledRecords = new();
     private readonly Lock _lock = new();
 
@@ -186,11 +242,12 @@ public sealed class InMemoryPaymentLedgerStore : IPaymentLedgerStore
             var sagaId = Guid.NewGuid();
             _idempotencyIndex[cmd.ClaimId] = sagaId;
             _sagaStates[sagaId] = SagaState.Reserved;
+            _sagaRecords[sagaId] = new SagaExecutionRecord(sagaId, cmd.ClaimId, cmd.Amount, SagaState.Reserved, cmd.TraceId);
             return Task.FromResult((true, sagaId, SagaState.Reserved, (string?)null));
         }
     }
 
-    public Task CompensateReservationAsync(Guid sagaId, Guid payerId, decimal amount, CancellationToken ct)
+    public Task CompensateReservationAsync(Guid sagaId, Guid payerId, decimal amount, string? reason, bool isTransient, CancellationToken ct)
     {
         lock (_lock)
         {
@@ -198,6 +255,16 @@ public sealed class InMemoryPaymentLedgerStore : IPaymentLedgerStore
             {
                 _balances[payerId] = _balances.GetValueOrDefault(payerId, 0m) + amount;
                 _sagaStates[sagaId] = SagaState.Compensated;
+
+                if (_sagaRecords.TryGetValue(sagaId, out var record))
+                {
+                    _sagaRecords[sagaId] = record with
+                    {
+                        State = SagaState.Compensated,
+                        FailureReason = reason,
+                        IsTransient = isTransient
+                    };
+                }
             }
         }
         return Task.CompletedTask;
@@ -208,6 +275,7 @@ public sealed class InMemoryPaymentLedgerStore : IPaymentLedgerStore
         lock (_lock)
         {
             _sagaStates[record.SagaId] = SagaState.Settled;
+            _sagaRecords[record.SagaId] = record;
             _settledRecords[record.SagaId] = record;
         }
         return Task.CompletedTask;
@@ -217,5 +285,13 @@ public sealed class InMemoryPaymentLedgerStore : IPaymentLedgerStore
     {
         _settledRecords.TryGetValue(sagaId, out var record);
         return Task.FromResult(record);
+    }
+
+    public Task<SagaExecutionRecord?> GetSagaRecordAsync(Guid sagaId, CancellationToken ct)
+    {
+        if (!_sagaRecords.TryGetValue(sagaId, out var record)) return Task.FromResult<SagaExecutionRecord?>(null);
+
+        SagaState current = _sagaStates.GetValueOrDefault(sagaId, record.State);
+        return Task.FromResult<SagaExecutionRecord?>(record with { State = current });
     }
 }

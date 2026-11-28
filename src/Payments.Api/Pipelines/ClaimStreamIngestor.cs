@@ -13,33 +13,48 @@ public sealed record ClaimPaymentCommand(
     decimal Amount,
     string TraceId);
 
+/// <summary>Outcome of a batch ingest: frames accepted into the channel and frames quarantined.</summary>
+public sealed record IngestResult(int Queued, int Rejected)
+{
+    public int Total => Queued + Rejected;
+}
+
 /// <summary>
 /// High-throughput, non-blocking batch ingestor.
-/// Streams raw NDJSON/EDI claim bytes via System.IO.Pipelines using ReadOnlySequence/Span
-/// to avoid intermediate string heap allocations, then hands off to a Bounded Channel
-/// with backpressure (BoundedChannelFullMode.Wait).
+/// Streams raw NDJSON claim bytes via System.IO.Pipelines using ReadOnlySequence/Span,
+/// then hands off to a Bounded Channel with backpressure (BoundedChannelFullMode.Wait).
+/// Malformed frames are quarantined (logged and counted) so one bad record cannot fail the batch.
 /// </summary>
-public sealed class ClaimStreamIngestor(ChannelWriter<ClaimPaymentCommand> channelWriter)
+public sealed class ClaimStreamIngestor(
+    ChannelWriter<ClaimPaymentCommand> channelWriter,
+    ILogger<ClaimStreamIngestor> logger)
 {
     public static readonly ActivitySource Telemetry = new("COMPANYNAME.HealthcarePayments.Ingestor");
 
-    public async Task<int> IngestStreamAsync(Stream networkStream, CancellationToken ct)
+    public async Task<IngestResult> IngestStreamAsync(Stream networkStream, CancellationToken ct)
     {
         using var activity = Telemetry.StartActivity("IngestClaimBatchStream");
         var traceId = activity?.TraceId.ToString() ?? ActivityTraceId.CreateRandom().ToString();
 
         var pipe = new Pipe();
-        int ingestedCount = 0;
+        int queued = 0;
+        int rejected = 0;
 
         // Producer task: fills PipeWriter from network stream without blocking threads
         Task writingTask = FillPipeAsync(networkStream, pipe.Writer, ct);
 
         // Consumer task: slices newline-delimited frames on the stack and pushes to Channel
-        Task readingTask = ReadPipeAsync(pipe.Reader, traceId, () => Interlocked.Increment(ref ingestedCount), ct);
+        Task readingTask = ReadPipeAsync(
+            pipe.Reader,
+            traceId,
+            () => Interlocked.Increment(ref queued),
+            () => Interlocked.Increment(ref rejected),
+            ct);
 
         await Task.WhenAll(writingTask, readingTask);
-        activity?.SetTag("claims.ingested", ingestedCount);
-        return ingestedCount;
+        activity?.SetTag("claims.queued", queued);
+        activity?.SetTag("claims.rejected", rejected);
+        return new IngestResult(queued, rejected);
     }
 
     private static async Task FillPipeAsync(Stream stream, PipeWriter writer, CancellationToken ct)
@@ -68,6 +83,7 @@ public sealed class ClaimStreamIngestor(ChannelWriter<ClaimPaymentCommand> chann
         PipeReader reader,
         string traceId,
         Action onItemEnqueued,
+        Action onItemRejected,
         CancellationToken ct)
     {
         try
@@ -79,13 +95,14 @@ public sealed class ClaimStreamIngestor(ChannelWriter<ClaimPaymentCommand> chann
 
                 while (TryReadLine(ref buffer, out ReadOnlySequence<byte> line))
                 {
-                    var cmd = ParseZeroAllocJson(line, traceId);
-                    if (cmd is not null)
-                    {
-                        // Non-blocking async backpressure: suspends task without pinning OS threads
-                        await channelWriter.WriteAsync(cmd, ct);
-                        onItemEnqueued();
-                    }
+                    await ProcessFrameAsync(line, traceId, onItemEnqueued, onItemRejected, ct);
+                }
+
+                // A final record without a trailing newline is still a record: flush it before completing.
+                if (result.IsCompleted && !buffer.IsEmpty)
+                {
+                    await ProcessFrameAsync(buffer, traceId, onItemEnqueued, onItemRejected, ct);
+                    buffer = buffer.Slice(buffer.End);
                 }
 
                 reader.AdvanceTo(buffer.Start, buffer.End);
@@ -96,6 +113,42 @@ public sealed class ClaimStreamIngestor(ChannelWriter<ClaimPaymentCommand> chann
         {
             await reader.CompleteAsync();
         }
+    }
+
+    private async Task ProcessFrameAsync(
+        ReadOnlySequence<byte> frame,
+        string traceId,
+        Action onItemEnqueued,
+        Action onItemRejected,
+        CancellationToken ct)
+    {
+        ReadOnlySequence<byte> trimmed = TrimCarriageReturn(frame);
+        if (trimmed.IsEmpty) return;
+
+        ClaimPaymentCommand? cmd;
+        try
+        {
+            cmd = ParseFrame(trimmed, traceId);
+        }
+        catch (Exception ex) when (ex is JsonException or FormatException or InvalidOperationException)
+        {
+            // Poison frame: quarantine it, keep the rest of the batch flowing.
+            onItemRejected();
+            logger.LogWarning(ex, "Trace={TraceId} quarantined malformed claim frame ({Bytes} bytes).",
+                traceId, trimmed.Length);
+            return;
+        }
+
+        if (cmd is null)
+        {
+            onItemRejected();
+            logger.LogWarning("Trace={TraceId} quarantined claim frame with no claimId.", traceId);
+            return;
+        }
+
+        // Non-blocking async backpressure: suspends task without pinning OS threads
+        await channelWriter.WriteAsync(cmd, ct);
+        onItemEnqueued();
     }
 
     private static bool TryReadLine(ref ReadOnlySequence<byte> buffer, out ReadOnlySequence<byte> line)
@@ -112,11 +165,24 @@ public sealed class ClaimStreamIngestor(ChannelWriter<ClaimPaymentCommand> chann
         return true;
     }
 
-    private static ClaimPaymentCommand? ParseZeroAllocJson(ReadOnlySequence<byte> line, string traceId)
+    private static ReadOnlySequence<byte> TrimCarriageReturn(in ReadOnlySequence<byte> frame)
     {
-        if (line.IsEmpty) return null;
+        if (frame.IsEmpty) return frame;
 
-        // Utf8JsonReader operates directly over ReadOnlySequence<byte> without string allocation
+        ReadOnlySequence<byte> trimmed = frame;
+        while (!trimmed.IsEmpty)
+        {
+            ReadOnlySequence<byte> last = trimmed.Slice(trimmed.Length - 1);
+            byte tail = last.FirstSpan[0];
+            if (tail is not ((byte)'\r' or (byte)' ' or (byte)'\t')) break;
+            trimmed = trimmed.Slice(0, trimmed.Length - 1);
+        }
+
+        return trimmed;
+    }
+
+    private static ClaimPaymentCommand? ParseFrame(ReadOnlySequence<byte> line, string traceId)
+    {
         var jsonReader = new Utf8JsonReader(line);
         Guid claimId = Guid.Empty, payerId = Guid.Empty;
         string npi = string.Empty;

@@ -1,10 +1,12 @@
 # Healthcare Payments Saga & Non-Blocking Ingestion Template
 
-A production-grade financial engineering reference architecture and GitHub Repository Template built with **.NET 10 (C#)**, **T-SQL**, and **Angular**. 
+[![Healthcare Payments CI/CD Quality Gate](https://github.com/jmwuerth/healthcare-payments-saga-ops/actions/workflows/ci-cd.yml/badge.svg)](https://github.com/jmwuerth/healthcare-payments-saga-ops/actions/workflows/ci-cd.yml)
+
+A financial-engineering reference implementation and GitHub Repository Template built with **.NET 10 (C#)**, **T-SQL**, and **Angular**. It is deliberately self-contained: the runnable demo needs no database, broker, or container runtime.
 
 This repository demonstrates two core pillars required for high-throughput financial and healthcare payment systems:
-1. **Resilient Distributed Transactions & Low-Latency I/O:** Replacing brittle Two-Phase Commit (2PC) distributed locks with **Saga Orchestration + Transactional Outbox**, paired with zero-allocation `System.IO.Pipelines` → `System.Threading.Channels` ingestion.
-2. **Engineering Governance & Guardrails-as-Code:** Enforcing bank-ready standards at the template level via `AGENTS.md` (for OpenCode/Copilot), dual-control `.github/CODEOWNERS` reviews, and mandatory CI/CD concurrency and zero-allocation SLA gates.
+1. **Resilient Distributed Transactions & Low-Latency I/O:** Replacing brittle Two-Phase Commit (2PC) distributed locks with **Saga Orchestration + Transactional Outbox**, paired with span-first `System.IO.Pipelines` → `System.Threading.Channels` ingestion.
+2. **Engineering Governance & Guardrails-as-Code:** Enforcing bank-ready standards at the template level via `AGENTS.md` (for OpenCode/Copilot), dual-control `.github/CODEOWNERS` reviews, and mandatory CI/CD concurrency, formatting and coverage gates.
 
 ---
 
@@ -33,13 +35,27 @@ This repository demonstrates two core pillars required for high-throughput finan
 ├── src/Payments.Api/
 │   ├── Guardrails/
 │   │   └── PaymentComplianceGuardrail.cs # Deterministic policy & NPI invariants
+│   ├── Hosting/
+│   │   ├── ActivityListenerHostedService.cs # Real W3C trace ids for saga + ingest spans
+│   │   ├── ClaimSagaConsumerWorker.cs    # Drains the bounded channel
+│   │   └── DemoDataSeeder.cs             # Development-only payer liquidity
+│   ├── Outbox/
+│   │   ├── IOutboxStore.cs               # Leased, fenced in-memory outbox
+│   │   └── OutboxRelayWorker.cs          # PeriodicTimer relay with fencing tokens
 │   ├── Pipelines/
-│   │   └── ClaimStreamIngestor.cs        # Zero-alloc Pipelines + Hybrid SequenceReader
+│   │   └── ClaimStreamIngestor.cs        # Pipelines + bounded channel + poison quarantine
 │   ├── Sagas/
 │   │   └── ClaimPaymentSagaOrchestrator.cs # Saga coordinator + compensating refunds
-│   └── Program.cs                        # Minimal API + Bounded Channel background worker
+│   └── Program.cs                        # Minimal API, health, read model, demo seeding
+├── scripts/
+│   └── demo.sh                           # 200 / 409 / replay / poison / 429 walkthrough
 ├── tests/Payments.Tests/
-│   └── PaymentSagaAndPipelineTests.cs    # Race-condition, compensation & GC memory SLA tests
+│   ├── PaymentSagaAndPipelineTests.cs    # Race-condition, compensation & replay tests
+│   ├── ResilienceAndThunderingHerdTests.cs # 429, circuit breaker, coalescing
+│   ├── ClaimStreamIngestorTests.cs       # Poison frames, trailing frame, CRLF
+│   ├── OutboxRelayTests.cs               # Lease, fencing token, dead-letter
+│   ├── SagaReadModelTests.cs             # Read model + outbox integration
+│   └── ApiSurfaceTests.cs                # HTTP status mapping and ProblemDetails
 └── AGENTS.md                             # AI coding assistant constraints (OpenCode / Copilot)
 ```
 
@@ -67,8 +83,8 @@ flowchart TD
         ING["ClaimStreamIngestor · System.IO.Pipelines fill and read loops · newline framing · Utf8JsonReader"]
         CHAN["Bounded Channel of ClaimPaymentCommand · capacity 10,000 · FullMode Wait backpressure"]
         WORKER["ClaimSagaConsumerWorker · BackgroundService · awaits orchestrator per frame"]
-        ACC["202 Accepted · QueuedClaims = parsed frame count"]
-        POISON["Malformed NDJSON line · exception escapes ReadPipeAsync · request returns 500"]
+        ACC["202 Accepted · queued and rejected frame counts"]
+        POISON["Malformed NDJSON line · quarantined and counted · batch still returns 202"]
         RATE --> SETTLE
         RATE --> BATCH
         BATCH --> ING
@@ -91,12 +107,14 @@ flowchart TD
         S2["Step 2 · PaymentComplianceGuardrail.Validate · amount above 0 · at most $250,000 · exactly 10 numeric NPI digits"]
         S3["Step 3 · HttpClearinghouseGateway.SettleAchAsync · AchClearinghouseGuard jittered retry · circuit breaker FailureRatio 0.5 · 2s per-attempt timeout"]
         SIM["SimulatedClearinghouseGateway · deterministic fallback when Clearinghouse:BaseUrl is unset · rejects NPIs starting with 999"]
+        OBX["Transactional outbox · ClaimFundsReserved.v1 / ClaimSettled.v1 / ClaimCompensated.v1 · leased relay with fencing tokens"]
         DDL["Reference only · sql/001_init_ledger_and_outbox.sql · PayerAccounts · ClaimPaymentSagas · OutboxMessages · usp_ReserveClaimFundsWithOutbox · never executed at runtime"]
         S1 --> S1A
         S1 --> S1B
         S1 --> S1C
         S1 --> S1D
         S1 -->|"funds reserved atomically"| S2
+        S1 -->|"outbox event"| OBX
         S2 -->|"compliant"| S3
         DDL -.-> S1
         S3 -.-> SIM
@@ -131,25 +149,27 @@ flowchart TD
 
     class UI,KEY client
     class RATE,SETTLE,BATCH,ING,CHAN,WORKER,ACC,POISON ingress
-    class COALESCE,S1,S1A,S1B,S1C,S1D,S2,S3 saga
+    class COALESCE,S1,S1A,S1B,S1C,S1D,S2,S3,OBX saga
     class OK ok
     class CONFLICT,BUSY,UNAVAILABLE err
     class DDL,SIM ref
 ```
 
-> Diagram reflects the code on `main` today: in-memory ledger, `SimulatedClearinghouseGateway` as the default ACH path (the HTTP gateway is used only when `Clearinghouse:BaseUrl` is configured), no outbox relay, no poison-frame quarantine. `sql/001_init_ledger_and_outbox.sql` is reference DDL only.
+> Diagram reflects the runnable template: in-memory ledger and outbox, `SimulatedClearinghouseGateway` as the default ACH path (the HTTP gateway is used only when `Clearinghouse:BaseUrl` is configured), a leased/fenced outbox relay, and poison-frame quarantine. `sql/001_init_ledger_and_outbox.sql` is reference DDL only.
 
-* **Zero-Allocation Batch Ingestion (`ClaimStreamIngestor.cs`):** Streams raw NDJSON claim batches via `System.IO.Pipelines` with explicit high/low watermarks (`64 KB` / `32 KB`), hybrid `ReadOnlySpan<byte>` / `SequenceReader<byte>` framing, `Utf8JsonReader` parsing (zero intermediate heap strings), poison-frame quarantine, and bounded `Channel<T>` backpressure.
+* **Non-Blocking Batch Ingestion (`ClaimStreamIngestor.cs`):** Streams raw NDJSON claim batches through `System.IO.Pipelines` (default `64 KB` / `32 KB` watermarks) into a bounded `Channel<T>` (`10,000`, `FullMode.Wait`). `Utf8JsonReader` parses directly over the `ReadOnlySequence<byte>`: GUIDs and decimals never materialize as strings, while the provider NPI is materialized once per frame. Malformed frames are quarantined and counted (`rejected`) instead of failing the batch, and a final record without a trailing newline is still flushed.
 * **Saga Orchestration & Transactional Outbox (`ClaimPaymentSagaOrchestrator.cs` & `001_init_ledger_and_outbox.sql`):**
   * Avoids cross-service 2PC locks by committing a **semantic lock** (`AvailableBalance` $\rightarrow$ `ReservedBalance`) and writing the `ClaimFundsReserved.v1` event to `dbo.OutboxMessages` inside a single local ACID transaction.
   * Uses client-generated `ClaimId` idempotency keys for safe network retries.
   * Automatically executes `CompensateReservationAsync` to restore payer liquidity if compliance guardrails or external ACH clearinghouse settlement fail.
-* **Deterministic AI & Policy Guardrails (`PaymentComplianceGuardrail.cs`):** Enforces strict financial ceilings (`$250,000` automated limit) and 10-digit NPI validation before funds move, tested against a `0-byte` managed heap allocation SLA (`GC.GetTotalMemory`).
+* **Deterministic AI & Policy Guardrails (`PaymentComplianceGuardrail.cs`):** Enforces strict financial ceilings (`$250,000` automated limit) and 10-digit NPI validation after reservation, so a violation triggers compensation rather than an early reject.
+* **Transactional Outbox Relay (`src/Payments.Api/Outbox/`):** Every state transition writes `ClaimFundsReserved.v1`, `ClaimSettled.v1` or `ClaimCompensated.v1` to an in-memory outbox. `OutboxRelayWorker` claims a batch under a 30-second lease and completes it with a fencing token, so a worker that stalls past its lease cannot overwrite a row another replica reclaimed. `GET /api/demo/outbox` exposes the rows in Development.
+* **Read Model & Real Tracing (`Program.cs`, `ActivityListenerHostedService.cs`):** `GET /api/payers/{id}/balance` and `GET /api/sagas/{id}` expose ledger state. An `ActivityListener` makes the `ActivitySource`s real, so the returned `traceId` is a server-generated W3C id rather than the client's echoed value.
 * **Frontend Idempotency (`claim-settlement.component.ts`):** Uses RxJS `exhaustMap` and Angular Signals to drop duplicate clicks while a Saga is in flight, rotating a client-side UUID `claimId` upon settlement.
-* **Anti-Thundering-Herd Resilience (`Program.cs`, `AchResiliencePipeline.cs`, `ClaimPaymentSagaOrchestrator.cs`):** A `PaymentIngressPolicy` token bucket (`QueueLimit = 0`) sheds overload with `429 Too Many Requests` and a cryptographically jittered `Retry-After` (1–5 s); the ACH client is wrapped in `AchClearinghouseGuard` (decorrelated-jitter exponential retries, `FailureRatio = 0.5` circuit breaker, 2 s per-attempt timeout); and concurrent retries for one `ClaimId` are coalesced single-flight, so 50 duplicate posts produce exactly one clearinghouse call.
+* **Anti-Thundering-Herd Resilience (`Program.cs`, `AchResiliencePipeline.cs`, `ClaimPaymentSagaOrchestrator.cs`):** A `PaymentIngressPolicy` token bucket, partitioned per client, (`QueueLimit = 0`) sheds overload with `429 Too Many Requests`, a `problem+json` body and a cryptographically jittered `Retry-After` (1–5 s); the ACH client is wrapped in `AchClearinghouseGuard` (decorrelated-jitter exponential retries, `FailureRatio = 0.5` circuit breaker, 2 s per-attempt timeout); and concurrent retries for one `ClaimId` are coalesced single-flight, so 50 duplicate posts produce exactly one clearinghouse call.
 * **Supply-Chain & Blast-Radius Gates (`Directory.Build.props`, `Directory.Packages.props`, `sql/001_init_ledger_and_outbox.sql`, `frontend/src/index.html`):** Central package management with committed `packages.lock.json` files and `--locked-mode` restores; `latest-recommended` analyzers plus pinned private `SecurityCodeScan` / `SonarAnalyzer` with warnings-as-errors; least-privilege SQL RBAC (`GRANT EXECUTE` only, `DENY` direct table access); and a strict CSP meta tag that blocks third-party scripts and unauthorized data exfiltration.
 
-> **Reference Template Boundary:** `Payments.Api` is framework-first rather than dependency-free: the single runtime NuGet dependency is `Microsoft.Extensions.Http.Resilience` (ACH egress), while the ledger and clearinghouse simulator remain in-process so the runnable API needs no database or external service. Reference T-SQL DDL (`sql/001_init_ledger_and_outbox.sql`) is provided for production wiring. See [Section 4 of `docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md#4-template-scope-vs-production-hardening-roadmap) and [[`docs/ROADMAP.md`](docs/ROADMAP.md)]([docs/ROADMAP.md](docs/ROADMAP.md)) for the production hardening roadmap (Outbox Relay worker with `UPDLOCK/READPAST` leasing, poison-frame quarantine, and `Testcontainers.MsSql` / OpenTelemetry OTLP integration).
+> **Reference Template Boundary:** `Payments.Api` is framework-first rather than dependency-free: the single runtime NuGet dependency is `Microsoft.Extensions.Http.Resilience` (ACH egress), while the ledger, outbox and clearinghouse simulator remain in-process so the runnable API needs no database or external service. Reference T-SQL DDL (`sql/001_init_ledger_and_outbox.sql`) is provided for production wiring. See [Section 4 of `docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md#4-template-scope-vs-production-hardening-roadmap) and [`docs/ROADMAP.md`](docs/ROADMAP.md) for the remaining hardening roadmap (SQL-backed outbox relay with `UPDLOCK/READPAST` leasing, durable poison-frame store, and `Testcontainers.MsSql` / OpenTelemetry OTLP integration).
 
 ### Why Saga + Transactional Outbox Over Two-Phase Commit (2PC)?
 
@@ -158,7 +178,7 @@ flowchart TD
 | Concern | Two-Phase Commit (2PC / MSDTC) | Saga Orchestration + Outbox (This Template) |
 | --- | --- | --- |
 | **Locking & Contention** | Enlists every resource manager; locks are held network-wide until the coordinator commits or aborts, so one slow participant blocks unrelated claims. | Single local T-SQL transaction applying the semantic lock `AvailableBalance` → `ReservedBalance`; no lock survives the commit. |
-| **Event Atomicity** | No guarantee that the commit and the downstream event publish both succeed; a crash between them silently loses the event. | `ClaimFundsReserved.v1` is written to `dbo.OutboxMessages` in the **same** local ACID transaction as the balance mutation. |
+| **Event Atomicity** | No guarantee that the commit and the downstream event publish both succeed; a crash between them silently loses the event. | `ClaimFundsReserved.v1` is written to the outbox in the **same** local commit as the balance mutation. The runnable demo uses `InMemoryOutboxStore`; `sql/001_init_ledger_and_outbox.sql` shows the equivalent single-transaction `dbo.OutboxMessages` write. |
 | **Failure & Rollback** | Abort requires every participant to be reachable and to honor the prepared vote; heuristic outcomes leave balances stranded. | `CompensateReservationAsync` restores reserved funds on any post-reservation failure and returns `409 Conflict` with liquidity fully restored (or `503 Service Unavailable` when the ACH circuit is open). |
 | **Retry Safety** | Retry semantics are coordinator-defined; duplicate commits after a timeout are a real double-charge risk. | Client-generated `ClaimId` idempotency keys make replays safe, single-flight coalescing collapses concurrent duplicates, and the Angular `exhaustMap` guard suppresses duplicate in-flight clicks. |
 
@@ -166,8 +186,8 @@ flowchart TD
 
 Replacing synchronous 2PC calls with a Transactional Outbox eliminates **temporal coupling**, but downstream consumers remain bound by **semantic and behavioral contracts**:
 
-* **Workflow Ordering (`Reserved` $\neq$ `Compliant`):** In `ClaimPaymentSagaOrchestrator`, `usp_ReserveClaimFundsWithOutbox` commits the `ClaimFundsReserved.v1` outbox event *before* `PaymentComplianceGuardrail` and the ACH gateway execute. Downstream consumers subscribing to `ClaimFundsReserved.v1` must treat it strictly as a **provisional liquidity lock**, not an authorized disbursement.
-* **Compensation & Rejection Semantics (`state: 3`):** Any post-reservation failure (guardrail violation or ACH rejection) triggers `CompensateReservationAsync` and returns `409 Conflict` with `state: 3` (`Compensated`). A tripped ACH circuit breaker also compensates, but returns `503 Service Unavailable` with `isTransient: true` so clients back off instead of treating it as a business rejection. Immediate pre-lock rejections (such as insufficient payer liquidity) also return `409 Conflict` with `state: 3` and a zeroed `SagaId` so HTTP clients have a uniform error contract.
+* **Workflow Ordering (`Reserved` $\neq$ `Compliant`):** In `ClaimPaymentSagaOrchestrator`, the reservation step (the reference `usp_ReserveClaimFundsWithOutbox` proc, or `InMemoryPaymentLedgerStore` at runtime) records the `ClaimFundsReserved.v1` outbox event *before* `PaymentComplianceGuardrail` and the ACH gateway execute. Downstream consumers subscribing to `ClaimFundsReserved.v1` must treat it strictly as a **provisional liquidity lock**, not an authorized disbursement.
+* **Compensation & Rejection Semantics (`state: 3`):** Any post-reservation failure (guardrail violation or ACH rejection) triggers `CompensateReservationAsync` and returns `409 Conflict` with `state: 3` (`Compensated`). A tripped ACH circuit breaker also compensates, but returns `503 Service Unavailable` with `isTransient: true` so clients back off instead of treating it as a business rejection. Immediate pre-lock rejections (such as insufficient payer liquidity) also return `409 Conflict` with `state: 3` and a zeroed `SagaId` so HTTP clients have a uniform error contract. Error bodies are RFC 7807 `application/problem+json` documents that keep `state`, `failureReason`, `isTransient` and `sagaId` at the top level and also embed the full record under `saga`.
 * **Idempotency Replay Scope:** `ClaimId` idempotency prevents double-reserving `AvailableBalance` in the ledger, while leaving the client key intact on `409 Conflict` for safe operator retries.
 
 ---
@@ -210,9 +230,17 @@ dotnet build HealthcarePayments.sln --configuration Release --no-restore -warnas
 # 3. Run concurrency, Saga compensation, Pipeline, resilience and coalescing tests
 dotnet test HealthcarePayments.sln --configuration Release --no-build --verbosity normal
 
-# 4. Run the Minimal API locally
+# 4. Run the Minimal API locally (Development seeds payer liquidity)
 dotnet run --project src/Payments.Api/Payments.Api.csproj
+
+# 5. Or run the scripted end-to-end demo: 200, 409, replay, poison frame, 429 burst
+scripts/demo.sh
 ```
+
+`scripts/demo.sh` starts the API if it is not already running, waits on `/health`, seeds the
+ledger, and prints the outcome of each scenario. Read-model endpoints (`GET /api/payers/{id}/balance`
+and `GET /api/sagas/{id}`) are always available; `POST /api/demo/seed` and `GET /api/demo/outbox`
+are Development-only.
 
 ---
 
@@ -246,8 +274,9 @@ gh repo create <org>/<new-service-name> \
 
 | Path | Purpose |
 | --- | --- |
-| `frontend/package.json` | Angular 20 dependencies plus `mock`, `start:mock`, and `start:mock:409` scripts (`concurrently`). |
-| `frontend/proxy.conf.json` | Forwards `/api` to `http://localhost:3000` so requests are real HTTP traffic. |
+| `frontend/package.json` | Angular 20 dependencies plus `start`/`start:api` (real API), `mock`, `start:mock`, and `start:mock:409` scripts (`concurrently`). |
+| `frontend/proxy.conf.json` | Forwards `/api` to `http://localhost:5065` (`Payments.Api`). |
+| `frontend/proxy.mock.conf.json` | Forwards `/api` to `http://localhost:3000` (offline mock). |
 | `frontend/mock-api.mjs` | Cross-platform Node mock server (built-in `node:http` / `node:crypto`, 600 ms latency). |
 | `frontend/src/main.ts` | Bootstraps `ClaimSettlementComponent` with `provideHttpClient()`. |
 | `frontend/src/index.html` | Mounts `<app-claim-settlement></app-claim-settlement>`. |
@@ -257,11 +286,23 @@ Start the mock API and the Angular dev server together:
 ```bash
 cd frontend
 npm install
-npm run start:mock       # 200 OK mock on :3000 + ng serve with proxy.conf.json
-npm run start:mock:409   # 409 Conflict mock on :3000 + ng serve with proxy.conf.json
+
+# Preferred: run against the real Payments.Api (start it on :5065 first)
+npm start
+
+# Offline fallback: 200 OK mock on :3000
+npm run start:mock
+
+# Offline fallback: 409 Conflict mock on :3000
+npm run start:mock:409
 ```
 
-Open the dev-server URL, then use **Chrome DevTools → Network (`Fetch/XHR`)** and rapidly click **Settle Provider Claim ($12,500)** 4–5 times. Only one `POST /api/claims/settle` should be in flight at a time, and the `Idempotency Key` rotates after `200 OK`.
+Open the dev-server URL. The panel lets you pick a payer, edit the amount and NPI, toggle a
+simulated ACH rejection, and watch the live payer balance, the saga state timeline, and the
+request log. Use **Chrome DevTools → Network (`Fetch/XHR`)** and rapidly click **Settle provider
+claim**: `exhaustMap` keeps exactly one request in flight and the idempotency key rotates only
+after `200 OK`. **Duplicate ×50** posts one `ClaimId` fifty times (one saga, one clearinghouse
+call) and **Burst 150** exercises the `429` path with a jittered `Retry-After`.
 
 The mock returns `200 OK` (`state: 2`) by default. To exercise the compensation UI, run `npm run start:mock:409` to launch both the `409 Conflict` mock server and Angular together. For the mock server alone, start it with `--409` or send the `X-Mock-Status: 409` header:
 
@@ -279,6 +320,6 @@ npx ng build
 #### Why keep a permanent mock workspace instead of the `/tmp` throwaway harness?
 
 * **Zero-Friction Onboarding:** Anyone cloning the repo can run `npm run start:mock` in `frontend/` and immediately test `ClaimSettlementComponent` in the browser instead of manually running `ng new` and `cat << 'INNER'` shell scripts in `/tmp`.
-* **Built-In `409 Conflict` & Failure Simulation:** In the real .NET API (`Program.cs`), `InMemoryPaymentLedgerStore` starts empty so every HTTP call returns `409 "Insufficient payer liquidity"`, and `SimulatedClearinghouseGateway` only rejects NPIs starting with `999`. Because `ClaimSettlementComponent` hardcodes `providerNpi: '1234567890'`, a permanent `mock-api.mjs` lets you easily toggle between `200 OK` (idempotency key rotation) and `409 Conflict` (semantic-lock compensation with key preservation) to test both UI states.
+* **Built-In `409 Conflict` & Failure Simulation:** In the real .NET API (`Program.cs`), Development seeds payer liquidity via `DemoDataSeeder`, so the happy path works out of the box; `SimulatedClearinghouseGateway` still rejects NPIs starting with `999` to force compensation. The permanent `mock-api.mjs` lets you toggle between `200 OK` (idempotency key rotation) and `409 Conflict` (semantic-lock compensation with key preservation) without running the API at all.
 * **Real Chrome DevTools Network & Latency Inspection:** Unlike in-memory Angular mocks, `mock-api.mjs` + `proxy.conf.json` routes real HTTP `POST /api/claims/settle` traffic over `localhost` with configurable latency (600ms), proving RxJS `exhaustMap` drops duplicate clicks in the `Fetch/XHR` tab.
 * **Faster CI & AOT Typechecking:** Now that `frontend/` is a real Angular workspace in the repo, GitHub Actions `ci-cd.yml` can run `npm ci && npx ng build` inside `frontend/` instead of scaffolding a brand-new Angular project in `/tmp/ci-angular` on every push.

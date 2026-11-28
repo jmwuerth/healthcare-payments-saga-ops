@@ -2,6 +2,7 @@
 using System.Text;
 using System.Threading.Channels;
 using Microsoft.Extensions.Logging.Abstractions;
+using Payments.Api.Outbox;
 using Payments.Api.Pipelines;
 using Payments.Api.Sagas;
 using Xunit;
@@ -20,6 +21,7 @@ public sealed class PaymentSagaAndPipelineTests
         var orchestrator = new ClaimPaymentSagaOrchestrator(
             store,
             new AlwaysApproveClearinghouse(),
+            new InMemoryOutboxStore(TimeProvider.System),
             NullLogger<ClaimPaymentSagaOrchestrator>.Instance);
 
         // Fire 25 concurrent claims of $100 each against a $1,000 balance
@@ -45,6 +47,7 @@ public sealed class PaymentSagaAndPipelineTests
         var orchestrator = new ClaimPaymentSagaOrchestrator(
             store,
             new AlwaysRejectClearinghouse(),
+            new InMemoryOutboxStore(TimeProvider.System),
             NullLogger<ClaimPaymentSagaOrchestrator>.Instance);
 
         var result = await orchestrator.ExecuteAsync(
@@ -59,7 +62,7 @@ public sealed class PaymentSagaAndPipelineTests
     public async Task PipelineIngestor_ShouldStreamAndParseNdjsonIntoBoundedChannel()
     {
         var channel = Channel.CreateBounded<ClaimPaymentCommand>(100);
-        var ingestor = new ClaimStreamIngestor(channel.Writer);
+        var ingestor = new ClaimStreamIngestor(channel.Writer, NullLogger<ClaimStreamIngestor>.Instance);
 
         var ndjson = new StringBuilder()
             .AppendLine(System.Globalization.CultureInfo.InvariantCulture, $"{{\"claimId\":\"{Guid.NewGuid()}\",\"payerId\":\"{Guid.NewGuid()}\",\"providerNpi\":\"1234567890\",\"amount\":250.50}}")
@@ -67,9 +70,10 @@ public sealed class PaymentSagaAndPipelineTests
             .ToString();
 
         await using var stream = new MemoryStream(Encoding.UTF8.GetBytes(ndjson));
-        int count = await ingestor.IngestStreamAsync(stream, CancellationToken.None);
+        IngestResult result = await ingestor.IngestStreamAsync(stream, CancellationToken.None);
 
-        Assert.Equal(2, count);
+        Assert.Equal(2, result.Queued);
+        Assert.Equal(0, result.Rejected);
         Assert.True(channel.Reader.TryRead(out var first));
         Assert.Equal(250.50m, first.Amount);
     }
@@ -85,6 +89,7 @@ public sealed class PaymentSagaAndPipelineTests
         var orchestrator = new ClaimPaymentSagaOrchestrator(
             store,
             clearinghouse,
+            new InMemoryOutboxStore(TimeProvider.System),
             NullLogger<ClaimPaymentSagaOrchestrator>.Instance);
 
         var cmd = new ClaimPaymentCommand(Guid.NewGuid(), payerId, "1234567890", 1500m, "trace-replay-1");
@@ -111,6 +116,7 @@ public sealed class PaymentSagaAndPipelineTests
         var orchestrator = new ClaimPaymentSagaOrchestrator(
             store,
             clearinghouse,
+            new InMemoryOutboxStore(TimeProvider.System),
             NullLogger<ClaimPaymentSagaOrchestrator>.Instance);
 
         var cmd = new ClaimPaymentCommand(Guid.NewGuid(), payerId, "1234567890", 400m, "trace-retry-1");

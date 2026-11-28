@@ -1,0 +1,91 @@
+using Microsoft.Extensions.Logging.Abstractions;
+using Payments.Api.Outbox;
+using Payments.Api.Pipelines;
+using Payments.Api.Sagas;
+using Xunit;
+
+namespace Payments.Tests;
+
+public sealed class SagaReadModelTests
+{
+    [Fact]
+    public async Task SettledSaga_ShouldBeReadableAndEmitReservedThenSettledEvents()
+    {
+        var store = new InMemoryPaymentLedgerStore();
+        var payerId = Guid.NewGuid();
+        store.SeedPayerBalance(payerId, 1_000m);
+
+        var outbox = new InMemoryOutboxStore(TimeProvider.System);
+        var orchestrator = new ClaimPaymentSagaOrchestrator(
+            store,
+            new ApproveGateway(),
+            outbox,
+            NullLogger<ClaimPaymentSagaOrchestrator>.Instance);
+
+        SagaExecutionRecord result = await orchestrator.ExecuteAsync(
+            new ClaimPaymentCommand(Guid.NewGuid(), payerId, "1234567890", 100m, "trace-read-1"),
+            CancellationToken.None);
+
+        SagaExecutionRecord? record = await store.GetSagaRecordAsync(result.SagaId, CancellationToken.None);
+
+        Assert.NotNull(record);
+        Assert.Equal(SagaState.Settled, record.State);
+        Assert.Equal(100m, record.Amount);
+        Assert.Equal(900m, store.GetBalance(payerId));
+
+        IReadOnlyList<OutboxMessage> events = outbox.Snapshot();
+        Assert.Equal(2, events.Count);
+        Assert.Contains(events, e => e.EventType == ClaimPaymentSagaOrchestrator.FundsReservedEvent);
+        Assert.Contains(events, e => e.EventType == ClaimPaymentSagaOrchestrator.SettledEvent);
+    }
+
+    [Fact]
+    public async Task CompensatedSaga_ShouldExposeTheReasonAndRestoreTheBalance()
+    {
+        var store = new InMemoryPaymentLedgerStore();
+        var payerId = Guid.NewGuid();
+        store.SeedPayerBalance(payerId, 1_000m);
+
+        var outbox = new InMemoryOutboxStore(TimeProvider.System);
+        var orchestrator = new ClaimPaymentSagaOrchestrator(
+            store,
+            new RejectGateway(),
+            outbox,
+            NullLogger<ClaimPaymentSagaOrchestrator>.Instance);
+
+        SagaExecutionRecord result = await orchestrator.ExecuteAsync(
+            new ClaimPaymentCommand(Guid.NewGuid(), payerId, "1234567890", 400m, "trace-read-2"),
+            CancellationToken.None);
+
+        SagaExecutionRecord? record = await store.GetSagaRecordAsync(result.SagaId, CancellationToken.None);
+
+        Assert.NotNull(record);
+        Assert.Equal(SagaState.Compensated, record.State);
+        Assert.False(record.IsTransient);
+        Assert.False(string.IsNullOrWhiteSpace(record.FailureReason));
+        Assert.Equal(1_000m, store.GetBalance(payerId));
+
+        IReadOnlyList<OutboxMessage> events = outbox.Snapshot();
+        Assert.Contains(events, e => e.EventType == ClaimPaymentSagaOrchestrator.CompensatedEvent);
+    }
+
+    [Fact]
+    public async Task UnknownSaga_ShouldReturnNull()
+    {
+        var store = new InMemoryPaymentLedgerStore();
+
+        Assert.Null(await store.GetSagaRecordAsync(Guid.NewGuid(), CancellationToken.None));
+    }
+
+    private sealed class ApproveGateway : IClearinghouseGateway
+    {
+        public Task<bool> SettleAchAsync(Guid sagaId, string providerNpi, decimal amount, CancellationToken ct) =>
+            Task.FromResult(true);
+    }
+
+    private sealed class RejectGateway : IClearinghouseGateway
+    {
+        public Task<bool> SettleAchAsync(Guid sagaId, string providerNpi, decimal amount, CancellationToken ct) =>
+            Task.FromResult(false);
+    }
+}

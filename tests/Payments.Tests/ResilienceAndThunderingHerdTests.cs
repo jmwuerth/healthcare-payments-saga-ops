@@ -1,13 +1,14 @@
+using System.Globalization;
 using System.Net;
+using System.Net.Http.Json;
+using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging.Abstractions;
 using Payments.Api.Hosting;
+using Payments.Api.Outbox;
 using Payments.Api.Pipelines;
 using Payments.Api.Sagas;
-using System.Net.Http.Json; 
-using Microsoft.AspNetCore.Mvc.Testing;
-using System.Globalization;
 using Xunit;
 
 namespace Payments.Tests;
@@ -71,6 +72,7 @@ public sealed class ResilienceAndThunderingHerdTests
         var orchestrator = new ClaimPaymentSagaOrchestrator(
             store,
             provider.GetRequiredService<IClearinghouseGateway>(),
+            new InMemoryOutboxStore(TimeProvider.System),
             NullLogger<ClaimPaymentSagaOrchestrator>.Instance);
 
         // First claim exhausts the retries and feeds the breaker's sampling window.
@@ -104,6 +106,7 @@ public sealed class ResilienceAndThunderingHerdTests
         var orchestrator = new ClaimPaymentSagaOrchestrator(
             store,
             clearinghouse,
+            new InMemoryOutboxStore(TimeProvider.System),
             NullLogger<ClaimPaymentSagaOrchestrator>.Instance);
 
         var claimId = Guid.NewGuid();
