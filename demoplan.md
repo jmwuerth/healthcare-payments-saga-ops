@@ -64,6 +64,7 @@ Each tier is independently reviewable. The demo path is Tier 0; everything after
 | 4.5 | Missing repository documents | `LICENSE`, `SECURITY.md`, `CONTRIBUTING.md` (new) |
 | 4.6 | Stop the orphan scaffolder blueprint from looking like a broken workflow | `docs/provision-service-workflow.yml` → `docs/blueprints/provision-service-workflow.yml` |
 | 4.7 | Keep local session transcripts out of git | `.gitignore` |
+| 4.8 | Enforce CA1873 logging discipline with source-generated `LoggerMessage` methods | `.editorconfig`, `Directory.Build.props`, `src/Payments.Api/**/*.cs`, `AGENTS.md`, `CONTRIBUTING.md` |
 
 ---
 

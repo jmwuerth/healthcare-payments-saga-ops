@@ -25,7 +25,7 @@ public sealed record IngestResult(int Queued, int Rejected)
 /// then hands off to a Bounded Channel with backpressure (BoundedChannelFullMode.Wait).
 /// Malformed frames are quarantined (logged and counted) so one bad record cannot fail the batch.
 /// </summary>
-public sealed class ClaimStreamIngestor(
+public sealed partial class ClaimStreamIngestor(
     ChannelWriter<ClaimPaymentCommand> channelWriter,
     ILogger<ClaimStreamIngestor> logger)
 {
@@ -134,15 +134,14 @@ public sealed class ClaimStreamIngestor(
         {
             // Poison frame: quarantine it, keep the rest of the batch flowing.
             onItemRejected();
-            logger.LogWarning(ex, "Trace={TraceId} quarantined malformed claim frame ({Bytes} bytes).",
-                traceId, trimmed.Length);
+            LogMalformedFrame(logger, ex, traceId, trimmed.Length);
             return;
         }
 
         if (cmd is null)
         {
             onItemRejected();
-            logger.LogWarning("Trace={TraceId} quarantined claim frame with no claimId.", traceId);
+            LogMissingClaimId(logger, traceId);
             return;
         }
 
@@ -204,4 +203,10 @@ public sealed class ClaimStreamIngestor(
 
         return claimId == Guid.Empty ? null : new ClaimPaymentCommand(claimId, payerId, npi, amount, traceId);
     }
+
+    [LoggerMessage(1, LogLevel.Warning, "Trace={TraceId} quarantined malformed claim frame ({Bytes} bytes).")]
+    private static partial void LogMalformedFrame(ILogger logger, Exception exception, string traceId, long bytes);
+
+    [LoggerMessage(2, LogLevel.Warning, "Trace={TraceId} quarantined claim frame with no claimId.")]
+    private static partial void LogMissingClaimId(ILogger logger, string traceId);
 }

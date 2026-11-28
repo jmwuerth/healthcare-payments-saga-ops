@@ -6,8 +6,6 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <EnableNETAnalyzers>true</EnableNETAnalyzers>
     <AnalysisLevel>latest-recommended</AnalysisLevel>
-    <!-- CA1848: LoggerMessage source-generated delegates are a follow-up refactor; this logging is not hot-path. -->
-    <NoWarn>$(NoWarn);CA1848</NoWarn>
   </PropertyGroup>
 
   <!-- Private analyzers: security dataflow (SecurityCodeScan) + bug/quality rules (Sonar). Versions are pinned centrally. -->

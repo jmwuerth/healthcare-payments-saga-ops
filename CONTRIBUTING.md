@@ -30,6 +30,8 @@ scripts/demo.sh
 
 1. **Warnings are errors.** Do not widen `NoWarn` to silence a new analyzer finding without an
    inline justification comment. Analyzer versions are pinned in `Directory.Packages.props`.
+   Logging uses `[LoggerMessage]` source-generated methods; CA1873 is enforced so expensive
+   arguments are not evaluated when logging is disabled.
 2. **Package versions are central.** Never put `Version="..."` on a `PackageReference`. After any
    dependency change, run `dotnet restore` and commit both `packages.lock.json` files; CI restores
    with `--locked-mode` and fails on drift.

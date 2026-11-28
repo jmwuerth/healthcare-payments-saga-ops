@@ -8,7 +8,7 @@ namespace Payments.Api.Outbox;
 /// (the in-memory analogue of <c>READPAST</c>). A worker that stalls past its lease cannot complete
 /// the row it lost, because its fencing token no longer matches.
 /// </summary>
-public sealed class OutboxRelayWorker(
+public sealed partial class OutboxRelayWorker(
     IOutboxStore store,
     ILogger<OutboxRelayWorker> logger) : BackgroundService
 {
@@ -49,26 +49,39 @@ public sealed class OutboxRelayWorker(
                 if (await store.CompleteAsync(message.MessageId, lease, ct))
                 {
                     published++;
-                    logger.LogInformation(
-                        "Trace={TraceId} outbox published {EventType} for claim {ClaimId} (attempt {Attempt}).",
-                        message.TraceId, message.EventType, message.ClaimId, message.AttemptCount);
+                    LogPublished(logger, message.TraceId, message.EventType, message.ClaimId, message.AttemptCount);
                 }
                 else
                 {
-                    logger.LogWarning(
-                        "Trace={TraceId} outbox lease lost for {MessageId}; another replica owns the row.",
-                        message.TraceId, message.MessageId);
+                    LogLeaseLost(logger, message.TraceId, message.MessageId);
                 }
             }
             catch (Exception ex) when (ex is not OperationCanceledException)
             {
                 await store.FailAsync(message.MessageId, lease, ex.Message, ct);
-                logger.LogError(ex,
-                    "Trace={TraceId} outbox publish failed for {MessageId} (attempt {Attempt}).",
-                    message.TraceId, message.MessageId, message.AttemptCount);
+                LogPublishFailed(logger, ex, message.TraceId, message.MessageId, message.AttemptCount);
             }
         }
 
         return published;
     }
+
+    [LoggerMessage(1, LogLevel.Information, "Trace={TraceId} outbox published {EventType} for claim {ClaimId} (attempt {Attempt}).")]
+    private static partial void LogPublished(
+        ILogger logger,
+        string traceId,
+        string eventType,
+        Guid claimId,
+        int attempt);
+
+    [LoggerMessage(2, LogLevel.Warning, "Trace={TraceId} outbox lease lost for {MessageId}; another replica owns the row.")]
+    private static partial void LogLeaseLost(ILogger logger, string traceId, Guid messageId);
+
+    [LoggerMessage(3, LogLevel.Error, "Trace={TraceId} outbox publish failed for {MessageId} (attempt {Attempt}).")]
+    private static partial void LogPublishFailed(
+        ILogger logger,
+        Exception exception,
+        string traceId,
+        Guid messageId,
+        int attempt);
 }

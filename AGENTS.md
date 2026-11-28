@@ -58,6 +58,7 @@ Do not add `Microsoft.AspNetCore.OpenApi` **11.x**: its Roslyn 5.11 generator fa
 - `PaymentComplianceGuardrail`: amount `> 0` and `<= 250_000m`, NPI exactly 10 digits. CODEOWNER-gated.
 - `ActivitySource`s are `COMPANYNAME.HealthcarePayments.Ingestor`, `.Saga` and `.Outbox`. `ActivityListenerHostedService` registers a listener at startup, so `traceId` is a real server-generated W3C id. Unit tests that construct the orchestrator directly do not attach the listener, so they fall back to the supplied trace id.
 - Outbox completion is fenced: `CompleteAsync`/`FailAsync` only succeed while `LockedUntil` matches the lease the worker claimed. Never "fix" a lost lease by completing unconditionally — that reintroduces the double-publish the fencing token exists to prevent.
+- All `ILogger` calls use `[LoggerMessage]` source-generated partial methods. CA1873 is enabled in `.editorconfig` and CA1848 is no longer suppressed, so expensive log arguments are never evaluated when a level is disabled; guard expensive construction with `logger.IsEnabled(...)`.
 
 ## Rule 5 — Anti-Thundering-Herd & Supply-Chain Resilience
 

@@ -27,7 +27,7 @@ public sealed record SagaExecutionRecord(
 /// Step 3: External Clearinghouse ACH/RTP Settlement -> Executes Compensating Refund on Failure
 /// Every state transition also writes a transactional-outbox event, relayed by <see cref="OutboxRelayWorker"/>.
 /// </summary>
-public sealed class ClaimPaymentSagaOrchestrator(
+public sealed partial class ClaimPaymentSagaOrchestrator(
     IPaymentLedgerStore ledgerStore,
     IClearinghouseGateway clearinghouse,
     IOutboxStore outbox,
@@ -85,20 +85,17 @@ public sealed class ClaimPaymentSagaOrchestrator(
             var existing = await ledgerStore.GetSettledRecordAsync(reservation.SagaId, ct);
             if (existing is not null)
             {
-                logger.LogInformation("Trace={TraceId} Claim={ClaimId} Saga={SagaId} replay of settled claim; returning existing record.",
-                    traceId, command.ClaimId, reservation.SagaId);
+                LogSettledReplay(logger, traceId, command.ClaimId, reservation.SagaId);
                 return existing;
             }
 
-            logger.LogInformation("Trace={TraceId} Claim={ClaimId} Saga={SagaId} replay of settled claim.",
-                traceId, command.ClaimId, reservation.SagaId);
+            LogSettledReplayWithoutRecord(logger, traceId, command.ClaimId, reservation.SagaId);
             return new SagaExecutionRecord(reservation.SagaId, command.ClaimId, command.Amount, SagaState.Settled, traceId);
         }
 
         if (!reservation.Success)
         {
-            logger.LogWarning("Trace={TraceId} Claim={ClaimId} rejected: {Reason}",
-                traceId, command.ClaimId, reservation.Error);
+            LogReservationRejected(logger, traceId, command.ClaimId, reservation.Error);
             return new SagaExecutionRecord(reservation.SagaId, command.ClaimId, command.Amount, reservation.CurrentState, traceId, reservation.Error);
         }
 
@@ -109,8 +106,7 @@ public sealed class ClaimPaymentSagaOrchestrator(
         var audit = PaymentComplianceGuardrail.Validate(command);
         if (!audit.IsCompliant)
         {
-            logger.LogWarning("Trace={TraceId} Claim={ClaimId} compensated due to compliance rule: {Reason}",
-                traceId, command.ClaimId, audit.ViolationReason);
+            LogComplianceCompensation(logger, traceId, command.ClaimId, audit.ViolationReason);
             return await CompensateAsync(reserved, command.PayerId, audit.ViolationReason ?? "Compliance violation", isTransient: false, ct);
         }
 
@@ -123,24 +119,20 @@ public sealed class ClaimPaymentSagaOrchestrator(
         catch (BrokenCircuitException ex)
         {
             // The ACH circuit is open: fail fast and release the semantic lock immediately.
-            logger.LogWarning(ex,
-                "Trace={TraceId} Claim={ClaimId} clearinghouse circuit open; compensating release executed.",
-                traceId, command.ClaimId);
+            LogCircuitOpen(logger, ex, traceId, command.ClaimId);
             return await CompensateAsync(reserved, command.PayerId, "Clearinghouse circuit open; reservation compensated", isTransient: true, ct);
         }
 
         if (!settled)
         {
-            logger.LogError("Trace={TraceId} Claim={ClaimId} clearinghouse failed; compensating release executed.",
-                traceId, command.ClaimId);
+            LogSettlementFailed(logger, traceId, command.ClaimId);
             return await CompensateAsync(reserved, command.PayerId, "Clearinghouse settlement rejected", isTransient: false, ct);
         }
 
         var settledRecord = reserved with { State = SagaState.Settled };
         await ledgerStore.MarkSettledAsync(settledRecord, ct);
         await EnqueueAsync(command.PayerId, settledRecord, SettledEvent, ct);
-        logger.LogInformation("Trace={TraceId} Claim={ClaimId} Saga={SagaId} settled for ${Amount}",
-            traceId, command.ClaimId, reservation.SagaId, command.Amount);
+        LogSettled(logger, traceId, command.ClaimId, reservation.SagaId, command.Amount);
 
         return settledRecord;
     }
@@ -184,6 +176,27 @@ public sealed class ClaimPaymentSagaOrchestrator(
 
         return outbox.EnqueueAsync(record.ClaimId, eventType, payload, record.TraceId, ct);
     }
+
+    [LoggerMessage(1, LogLevel.Information, "Trace={TraceId} Claim={ClaimId} Saga={SagaId} replay of settled claim; returning existing record.")]
+    private static partial void LogSettledReplay(ILogger logger, string traceId, Guid claimId, Guid sagaId);
+
+    [LoggerMessage(2, LogLevel.Information, "Trace={TraceId} Claim={ClaimId} Saga={SagaId} replay of settled claim.")]
+    private static partial void LogSettledReplayWithoutRecord(ILogger logger, string traceId, Guid claimId, Guid sagaId);
+
+    [LoggerMessage(3, LogLevel.Warning, "Trace={TraceId} Claim={ClaimId} rejected: {Reason}")]
+    private static partial void LogReservationRejected(ILogger logger, string traceId, Guid claimId, string? reason);
+
+    [LoggerMessage(4, LogLevel.Warning, "Trace={TraceId} Claim={ClaimId} compensated due to compliance rule: {Reason}")]
+    private static partial void LogComplianceCompensation(ILogger logger, string traceId, Guid claimId, string? reason);
+
+    [LoggerMessage(5, LogLevel.Warning, "Trace={TraceId} Claim={ClaimId} clearinghouse circuit open; compensating release executed.")]
+    private static partial void LogCircuitOpen(ILogger logger, Exception exception, string traceId, Guid claimId);
+
+    [LoggerMessage(6, LogLevel.Error, "Trace={TraceId} Claim={ClaimId} clearinghouse failed; compensating release executed.")]
+    private static partial void LogSettlementFailed(ILogger logger, string traceId, Guid claimId);
+
+    [LoggerMessage(7, LogLevel.Information, "Trace={TraceId} Claim={ClaimId} Saga={SagaId} settled for ${Amount}")]
+    private static partial void LogSettled(ILogger logger, string traceId, Guid claimId, Guid sagaId, decimal amount);
 }
 
 public interface IPaymentLedgerStore

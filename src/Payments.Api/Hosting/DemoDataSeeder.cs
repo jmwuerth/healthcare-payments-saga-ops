@@ -7,7 +7,7 @@ namespace Payments.Api.Hosting;
 /// every settle request returns <c>409 Insufficient payer liquidity</c>, which makes the runnable
 /// template impossible to demo. Production never runs this: balances come from the ledger database.
 /// </summary>
-public sealed class DemoDataSeeder(
+public sealed partial class DemoDataSeeder(
     InMemoryPaymentLedgerStore ledger,
     IConfiguration configuration,
     IHostEnvironment environment,
@@ -24,10 +24,7 @@ public sealed class DemoDataSeeder(
         if (!configuration.GetValue("Demo:SeedLedger", true)) return Task.CompletedTask;
 
         Seed(ledger, configuration);
-        logger.LogInformation(
-            "Demo ledger seeded: payer {PayerId} available balance {Balance}.",
-            PrimaryPayerId,
-            ledger.GetBalance(PrimaryPayerId));
+        LogSeedCompleted(logger, PrimaryPayerId, ledger.GetBalance(PrimaryPayerId));
         return Task.CompletedTask;
     }
 
@@ -38,4 +35,7 @@ public sealed class DemoDataSeeder(
         ledger.SeedPayerBalance(PrimaryPayerId, configuration.GetValue("Demo:PrimaryPayerBalance", DefaultBalance));
         ledger.SeedPayerBalance(SecondaryPayerId, configuration.GetValue("Demo:SecondaryPayerBalance", DefaultBalance));
     }
+
+    [LoggerMessage(1, LogLevel.Information, "Demo ledger seeded: payer {PayerId} available balance {Balance}.")]
+    private static partial void LogSeedCompleted(ILogger logger, Guid payerId, decimal balance);
 }
