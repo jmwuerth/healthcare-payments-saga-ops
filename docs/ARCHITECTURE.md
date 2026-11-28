@@ -23,7 +23,7 @@ sequenceDiagram
     Note over DB: Single ACID Tx:<br/>1. Check ClaimId idempotency<br/>2. Move Available -> Reserved<br/>3. Insert OutboxMessages row
     DB-->>API: Reserved (SagaId, Status=1)
 
-    API->>Guard: Validate(cmd) [Zero-Alloc]
+    API->>Guard: Validate(cmd) [Deterministic]
     alt Compliance Violation
         Guard-->>API: Rejected (e.g., > \$250k limit)
         API->>DB: CompensateReservationAsync()
@@ -42,6 +42,17 @@ sequenceDiagram
     end
 ```
 
+### Outbox relay semantics (implemented in-memory)
+
+`InMemoryOutboxStore` mirrors the SQL contract that `sql/001_init_ledger_and_outbox.sql` describes:
+
+1. **Claim** — select unprocessed rows with `AttemptCount < 5` and `LockedUntilUtc IS NULL OR <= NOW`, then stamp `LockedUntilUtc = NOW + 30s` and increment `AttemptCount`. The SQL equivalent is `WITH (UPDLOCK, READPAST, ROWLOCK)`.
+2. **Publish** — `OutboxRelayWorker` emits the event; in production this is a Kafka/MQ producer.
+3. **Complete with a fencing token** — `UPDATE ... WHERE MessageId = @Id AND LockedUntilUtc = @Lease`. A worker that stalled past its lease updates zero rows and cannot overwrite the row a healthy replica has since reclaimed.
+4. **Dead-letter** — after five failed attempts the row is never claimed again and is visible through `GET /api/demo/outbox` in Development.
+
+The tests in `tests/Payments.Tests/OutboxRelayTests.cs` encode the lease, the zombie-writer rejection and the dead-letter cap.
+
 ---
 
 ## 2. Non-Blocking Ingestion Pipeline (`Pipelines` $\rightarrow$ `Channels`)
@@ -51,14 +62,14 @@ To ingest large batch claim files (NDJSON/EDI) without exhausting thread-pool th
 ```mermaid
 flowchart LR
     A[HTTP Request Body Stream] -->|FillPipeAsync| B[System.IO.Pipelines<br/>64KB High / 32KB Low Watermark]
-    B -->|ReadOnlySpan / SequenceReader| C[Utf8JsonReader<br/>Zero-Alloc Stack Parsing]
+    B -->|ReadOnlySequence| C[Utf8JsonReader<br/>Span-First Parsing]
     C -->|Valid Frame| D[Bounded Channel&lt;T&gt;<br/>Capacity: 10,000 / Wait Mode]
     C -->|Malformed JSON| E[Poison-Frame Quarantine<br/>Structured Warning Log]
     D -->|ReadAllAsync| F[ClaimSagaConsumerWorker<br/>BackgroundService]
 ```
 
 1. **TCP-Level Backpressure:** `PipeOptions` pauses `FillPipeAsync` at `65,536` bytes and resumes at `32,768` bytes if downstream processing slows down.
-2. **Zero-Allocation Parsing:** `TryReadLineHybrid` slices contiguous memory segments using `ReadOnlySpan<byte>` (falling back to `SequenceReader<byte>` across multi-segment boundaries), and `Utf8JsonReader` deserializes fields directly from UTF-8 bytes without allocating intermediate `string` payloads.
+2. **Span-First Parsing:** `TryReadLine` slices the `ReadOnlySequence<byte>` at the next `\n` and `Utf8JsonReader` reads GUIDs and decimals directly from the UTF-8 bytes. The provider NPI is materialized once per frame because the command carries it as a `string`, so the accurate claim is "no intermediate string payloads", not "zero allocations". A hybrid `SequenceReader<byte>` reader remains on the roadmap.
 3. **Consumer Backpressure:** `Channel.CreateBounded<ClaimPaymentCommand>(10_000)` with `BoundedChannelFullMode.Wait` asynchronously suspends ingestion tasks rather than dropping messages or buffering unboundedly in RAM.
 
 ---
@@ -67,18 +78,18 @@ flowchart LR
 
 | Control Layer | Implementation | Purpose |
 | :--- | :--- | :--- |
-| **AI Guardrails** | `AGENTS.md` | Constrains OpenCode and Copilot to zero-allocation hot paths, Saga+Outbox patterns, and OpenTelemetry `ActivitySource` tracing. |
+| **AI Guardrails** | `AGENTS.md` | Constrains OpenCode and Copilot to span-first hot paths, Saga+Outbox patterns, and OpenTelemetry `ActivitySource` tracing. |
 | **Segregation of Duties** | `.github/CODEOWNERS` | Requires `@jmwuerth` approval for changes to `/sql/`, `/Guardrails/`, `/AGENTS.md`, or `/.github/workflows/`. |
-| **Automated CI Gates** | `.github/workflows/ci-cd.yml` | Enforces `dotnet build -warnaserror` and blocks PR merges if concurrency, compensation, or `0-byte` GC SLA tests fail. |
-| **Supply-Chain & Blast Radius** | `Directory.Packages.props` & `index.html` | Enforces `--locked-mode` SHA-512 lockfiles, `SecurityCodeScan`/`SonarAnalyzer` (`PrivateAssets="all"`), `GRANT EXECUTE`-only SQL RBAC, and strict browser CSP (`connect-src 'self'`). |
+| **Automated CI Gates** | `.github/workflows/ci-cd.yml` | Enforces `dotnet build -warnaserror`, `dotnet format --verify-no-changes`, an 80% line-coverage floor (source-generated `[LoggerMessage]` code excluded via `coverlet.runsettings`), and blocks PR merges if concurrency, compensation, replay, outbox-fencing or rate-limit tests fail. |
+| **Supply-Chain & Blast Radius** | `Directory.Packages.props`, `.github/workflows/` & `index.html` | Enforces `--locked-mode` SHA-512 lockfiles, `SecurityCodeScan`/`SonarAnalyzer` (`PrivateAssets="all"`), CodeQL, dependency review, CycloneDX SBOM generation, `GRANT EXECUTE`-only SQL RBAC, and strict browser CSP (`connect-src 'self'`). |
 
 ---
 
 ## 4. Template Scope vs. Production Hardening Roadmap
 
-This repository is structured as a lightweight, self-contained reference template (requiring no external database, broker, or Docker daemon to build and run) for local concurrency, resilience, and memory-SLA testing.
-* **Current Reference Implementation:** Uses an in-memory ledger and deterministic clearinghouse simulator alongside `Microsoft.Extensions.Http.Resilience` (jittered retries, circuit breaker, timeouts), edge rate limiting, single-flight coalescing, reference T-SQL DDL (`sql/001_init_ledger_and_outbox.sql`), and non-blocking `System.IO.Pipelines` ingestion.
-* **Production Hardening Roadmap:** Details future enhancements including lease-based Outbox Relay workers (`UPDLOCK, READPAST, ROWLOCK`), durable batch ingestion with poison-frame quarantine, and `Testcontainers.MsSql` / OpenTelemetry OTLP integration.
+This repository is structured as a lightweight, self-contained reference template (requiring no external database, broker, or Docker daemon to build and run) for local concurrency, resilience, and idempotency testing.
+* **Current Reference Implementation:** Uses an in-memory ledger and deterministic clearinghouse simulator alongside `Microsoft.Extensions.Http.Resilience` (jittered retries, circuit breaker, timeouts), per-client edge rate limiting, single-flight coalescing, reference T-SQL DDL (`sql/001_init_ledger_and_outbox.sql`), non-blocking `System.IO.Pipelines` ingestion with per-frame poison quarantine, an in-memory leased/fenced outbox relay, a read model (`/api/payers/{id}/balance`, `/api/sagas/{id}`), and a real `ActivityListener` that produces W3C trace ids.
+* **Production Hardening Roadmap:** Details future enhancements including SQL-backed lease-based Outbox Relay workers (`UPDLOCK, READPAST, ROWLOCK`), durable poison-frame dead-letter storage, and `Testcontainers.MsSql` / OpenTelemetry OTLP integration.
 
 ### Production-Ready Target Architecture (End-to-End Blueprint)
 
@@ -97,7 +108,7 @@ flowchart TD
         direction TB
         CLIENT["Angular UI (Strict CSP + exhaustMap)<br/>or Batch NDJSON Stream"]
         RL["Edge Token-Bucket Rate Limiter (PaymentIngressPolicy)<br/>Sheds bursts: 429 Too Many Requests + Jittered Retry-After (1-5s)"]
-        COALESCE["Payments.Api Pod<br/>1. Single-Flight Coalescing: ConcurrentDictionary&lt;ClaimId, Lazy&lt;Task&gt;&gt;<br/>2. Zero-Alloc Guardrail: &lt;= \$250k, 10-digit NPI (0-byte GC SLA)<br/>3. Least-Privilege EXECUTE-only SQL RBAC"]
+        COALESCE["Payments.Api Pod<br/>1. Single-Flight Coalescing: ConcurrentDictionary&lt;ClaimId, Lazy&lt;Task&gt;&gt;<br/>2. Deterministic Guardrail: &lt;= \$250k, 10-digit NPI<br/>3. Least-Privilege EXECUTE-only SQL RBAC"]
         SQL["SQL Server (Primary OLTP — Single Local ACID Transaction)<br/>(a) ClaimPaymentSagas → UNIQUE(ClaimId) check (Settled → 200; Reserved → 409)<br/>(b) PayerAccounts → Semantic Lock: AvailableBalance - Amt, ReservedBalance + Amt<br/>(c) OutboxMessages → INSERT (MessageId, ClaimId, Payload, TraceId, ProcessedAt=NULL)"]
 
         CLIENT -->|"POST /api/claims/settle<br/>(ClaimId + W3C traceparent)"| RL
@@ -111,7 +122,7 @@ flowchart TD
         direction TB
         PODA["OutboxRelayWorker (Pod A)<br/>PeriodicTimer (200ms)<br/>Claims Rows 1..50 WITH (UPDLOCK, READPAST, ROWLOCK)<br/>LockedUntilUtc = NOW + 30s | AttemptCount += 1"]
         PODB["OutboxRelayWorker (Pod B)<br/>PeriodicTimer (200ms)<br/>Skips Rows 1..50 immediately (zero wait!)<br/>Claims Rows 51..100 | LockedUntilUtc = NOW + 30s"]
-        CHAN["Bounded Channel&lt;T&gt; (Cap: 500)<br/>FullMode.Wait Backpressure + W3C ActivityContext"]
+        CHAN["Bounded Channel&lt;T&gt; (Cap: 10,000 default)<br/>FullMode.Wait Backpressure + W3C ActivityContext"]
         POLLY["Polly v8 Egress Guard (AchClearinghouseGuard)<br/>• Decorrelated Jitter Exponential Retries (UseJitter = true)<br/>• Circuit Breaker (FailureRatio = 0.5, 30s break) + 2s Timeout<br/>• Open Circuit → CompensateReservationAsync() + 503 Fast Fail"]
         SUCC["Publish Succeeds<br/>1. Broker ACK (Partition Key = ClaimId)<br/>2. Fencing-Token Completion:<br/>UPDATE OutboxMessages SET ProcessedAt = NOW<br/>WHERE MessageId = @Id AND LockedUntilUtc = @Lease"]
         CRASH["Pod A Crashes / GC Freeze<br/>1. ProcessedAt stays NULL; after 30s lease expires<br/>2. Pod B reclaims expired row & republishes<br/>3. Late Pod A UPDATE fails (0 rows affected — zombie blocked)<br/>4. AttemptCount &gt;= 5 → Dead-Letter / Alert"]

@@ -8,7 +8,7 @@ on:
 
 jobs:
   build-and-test:
-    name: Build & Run Concurrency/Guardrail Unit Tests
+    name: Build, Format & Run Concurrency/Guardrail Unit Tests
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -20,8 +20,35 @@ jobs:
         run: dotnet restore HealthcarePayments.sln --locked-mode
       - name: Build (Treat Warnings as Errors)
         run: dotnet build HealthcarePayments.sln --configuration Release --no-restore -warnaserror
+      - name: Verify formatting
+        run: dotnet format HealthcarePayments.sln --verify-no-changes --no-restore
       - name: Execute xUnit Saga, Pipeline & AI Guardrail Gates
-        run: dotnet test HealthcarePayments.sln --configuration Release --no-build --verbosity normal
+        run: >
+          dotnet test HealthcarePayments.sln --configuration Release --no-build
+          --collect:"XPlat Code Coverage" --settings coverlet.runsettings
+          --results-directory TestResults --verbosity normal
+      - name: Enforce line coverage floor
+        run: |
+          python3 - <<'PY'
+          import glob
+          import sys
+          import xml.etree.ElementTree as ET
+
+          reports = glob.glob('TestResults/**/coverage.cobertura.xml', recursive=True)
+          if not reports:
+              sys.exit('coverage report not found')
+          root = ET.parse(reports[0]).getroot()
+          line_rate = float(root.get('line-rate', '0')) * 100
+          print(f'line coverage: {line_rate:.1f}%')
+          if line_rate < 80:
+              sys.exit(f'line coverage {line_rate:.1f}% is below the 80% floor')
+          PY
+      - name: Upload coverage report
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage
+          path: TestResults/**/coverage.cobertura.xml
+          if-no-files-found: error
 
   angular-build:
     name: Angular Template Build & Typecheck

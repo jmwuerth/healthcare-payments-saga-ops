@@ -1,0 +1,106 @@
+#!/usr/bin/env bash
+# End-to-end demo: success, compensation, idempotent replay, poison quarantine, load shedding.
+# Usage: scripts/demo.sh [--no-start]
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+BASE_URL="${BASE_URL:-http://localhost:5065}"
+PAYER_ID="${PAYER_ID:-11111111-1111-1111-1111-111111111111}"
+START_API=1
+
+for arg in "$@"; do
+  case "$arg" in
+    --no-start) START_API=0 ;;
+    *) echo "unknown argument: $arg" >&2; exit 2 ;;
+  esac
+done
+
+new_uuid() {
+  if command -v uuidgen >/dev/null 2>&1; then
+    uuidgen | tr 'A-Z' 'a-z'
+  else
+    cat /proc/sys/kernel/random/uuid
+  fi
+}
+
+settle() {
+  local claim_id="$1" npi="$2" amount="$3"
+  curl -s -o /tmp/demo-response.json -w '%{http_code}' \
+    -X POST "$BASE_URL/api/claims/settle" \
+    -H 'Content-Type: application/json' \
+    -d "{\"claimId\":\"$claim_id\",\"payerId\":\"$PAYER_ID\",\"providerNpi\":\"$npi\",\"amount\":$amount,\"traceId\":\"demo\"}"
+}
+
+balance() {
+  curl -s "$BASE_URL/api/payers/$PAYER_ID/balance"
+}
+
+if curl -sf "$BASE_URL/health" >/dev/null 2>&1; then
+  echo "Using the Payments.Api already listening on $BASE_URL"
+else
+  echo "Starting Payments.Api on $BASE_URL ..."
+  (cd "$ROOT" && exec dotnet run --project src/Payments.Api --configuration Release \
+    > /tmp/payments-api-demo.log 2>&1) &
+  API_PID=$!
+  trap 'kill "$API_PID" 2>/dev/null || true' EXIT
+fi
+
+for _ in $(seq 1 120); do
+  curl -sf "$BASE_URL/health" >/dev/null 2>&1 && break
+  sleep 0.5
+done
+curl -sf "$BASE_URL/health" >/dev/null 2>&1 || { echo "API did not become healthy" >&2; exit 1; }
+
+echo
+echo "== 0. Seed payer liquidity =============================================="
+curl -s -X POST "$BASE_URL/api/demo/seed" >/dev/null
+echo "available balance: $(balance)"
+
+echo
+echo "== 1. Happy path: settle a compliant claim =============================="
+CLAIM_ID="$(new_uuid)"
+CODE="$(settle "$CLAIM_ID" 1234567890 12500)"
+echo "HTTP $CODE  $(cat /tmp/demo-response.json)"
+echo "available balance: $(balance)"
+
+echo
+echo "== 2. Idempotent replay: same ClaimId, no second ACH call ==============="
+CODE="$(settle "$CLAIM_ID" 1234567890 12500)"
+echo "HTTP $CODE  $(cat /tmp/demo-response.json)"
+echo "available balance: $(balance)  (unchanged)"
+
+echo
+echo "== 3. Compensation: ACH rejects NPI starting with 999 ==================="
+CODE="$(settle "$(new_uuid)" 9990000000 250)"
+echo "HTTP $CODE  $(cat /tmp/demo-response.json)"
+echo "available balance: $(balance)  (restored)"
+
+echo
+echo "== 4. Poison-frame quarantine: one bad NDJSON line, batch still 202 ======"
+printf '{"claimId":"%s","payerId":"%s","providerNpi":"1234567890","amount":10}\nnot-json\n' \
+  "$(new_uuid)" "$PAYER_ID" \
+  | curl -s -o /tmp/demo-response.json -w 'HTTP %{http_code}  ' \
+      -X POST "$BASE_URL/api/claims/ingest-batch" \
+      -H 'Content-Type: application/x-ndjson' --data-binary @-
+cat /tmp/demo-response.json
+echo
+
+echo
+echo "== 5. Thundering herd: 150 concurrent requests =========================="
+seq 1 150 | xargs -P 50 -I{} curl -s -o /dev/null -w '%{http_code}\n' \
+  -X POST "$BASE_URL/api/claims/settle" \
+  -H 'Content-Type: application/json' \
+  -d "{\"claimId\":\"$(new_uuid)\",\"payerId\":\"$PAYER_ID\",\"providerNpi\":\"1234567890\",\"amount\":1,\"traceId\":\"burst\"}" \
+  | sort | uniq -c | sed 's/^/  /'
+
+echo
+echo "== 6. Outbox relay: events written in the reservation transaction ========"
+curl -s "$BASE_URL/api/demo/outbox" \
+  | python3 -c 'import json,sys
+rows = json.load(sys.stdin)
+relayed = sum(1 for row in rows if row.get("processedAt"))
+print(f"  {len(rows)} events, {relayed} relayed")' \
+  2>/dev/null || echo "  (install python3 to summarise the outbox)"
+
+echo
+echo "Done."
