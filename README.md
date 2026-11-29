@@ -1,6 +1,6 @@
 # Healthcare Payments Saga & Non-Blocking Ingestion Template
 
-[![Healthcare Payments CI/CD Quality Gate](https://github.com/jmwuerth/healthcare-payments-saga-ops/actions/workflows/ci-cd.yml/badge.svg)](https://github.com/jmwuerth/healthcare-payments-saga-ops/actions/workflows/ci-cd.yml)
+[![CI quality gate](https://img.shields.io/badge/CI-see%20Actions-brightgreen.svg)](.github/workflows/ci-cd.yml)
 
 A financial-engineering reference implementation and GitHub Repository Template built with **.NET 10 (C#)**, **T-SQL**, and **Angular**. It is deliberately self-contained: the runnable demo needs no database, broker, or container runtime.
 
@@ -250,7 +250,7 @@ To meet enterprise banking standards for AI-assisted development (`OpenCode` / `
 
 | Control Layer | Enforced In | Mechanism & Blast-Radius Defense |
 | :--- | :--- | :--- |
-| **Dual-Control ("Four-Eyes" Principle)** | `.github/CODEOWNERS` & `AGENTS.md` | Requires independent `@jmwuerth` sign-off on high-blast-radius paths (`/sql/`, `/Guardrails/`, `/.github/workflows/`, `Directory.*.props`, `packages.lock.json`). Prevents an AI agent or single contributor from weakening the `$250k` settlement cap or 10-digit NPI invariant. |
+| **Dual-Control ("Four-Eyes" Principle)** | `.github/CODEOWNERS` & `AGENTS.md` | Requires independent sign-off from the owner listed in `.github/CODEOWNERS` on high-blast-radius paths (`/sql/`, `/Guardrails/`, `/.github/workflows/`, `Directory.*.props`, `packages.lock.json`). Prevents an AI agent or single contributor from weakening the `$250k` settlement cap or 10-digit NPI invariant. |
 | **Deterministic Lockfile Integrity** | `Directory.Packages.props` & `ci-cd.yml` | Central Package Management (`ManagePackageVersionsCentrally`) with transitive pinning and SHA-512 `packages.lock.json` verification (`dotnet restore --locked-mode` and `npm ci`). Any unapproved or tampered dependency fails CI immediately. |
 | **Compile-Time Security & Bug Gates** | `Directory.Build.props` & `ci-cd.yml` | Enforces `<TreatWarningsAsErrors>true</TreatWarningsAsErrors>` (`-warnaserror`), `latest-recommended` .NET analyzers, `SonarAnalyzer.CSharp`, and `SecurityCodeScan.VS2019` (`PrivateAssets="all"`). AI-generated code cannot pass `dotnet build` with lingering warnings or weak-crypto/injection findings (`SCS0005`, etc.). |
 | **Minimal Runtime Footprint & CSP** | `Payments.Api.csproj` & `frontend/src/index.html` | Ships only a single runtime NuGet dependency (`Microsoft.Extensions.Http.Resilience`) and enforces a strict browser Content Security Policy (`connect-src 'self'`) to block compromised frontend packages from exfiltrating payment payloads. |
@@ -259,11 +259,11 @@ To meet enterprise banking standards for AI-assisted development (`OpenCode` / `
 
 ## Using This Repository as a Team Template
 
-Engineers can scaffold a new compliant microservice inheriting `AGENTS.md`, `CODEOWNERS`, OpenTelemetry `ActivitySource` tracing, and CI quality gates from Day 1:
+Engineers can scaffold a new compliant microservice inheriting `AGENTS.md`, `CODEOWNERS`, OpenTelemetry `ActivitySource` tracing, and CI quality gates from Day 1. Replace `<template-owner>` with the account that published the template, then follow [the template setup checklist](docs/TEMPLATE_SETUP.md):
 
 ```bash
 gh repo create <org>/<new-service-name> \
-  --template jmwuerth/healthcare-payments-saga-ops \
+  --template <template-owner>/healthcare-payments-saga-ops \
   --private \
   --clone
 ```

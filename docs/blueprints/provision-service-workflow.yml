@@ -22,7 +22,7 @@ jobs:
     runs-on: ubuntu-latest
     env:
       GH_TOKEN: ${{ secrets.ORG_PROVISIONER_TOKEN }}
-      OWNER: jmwuerth
+      OWNER: "${{ github.repository_owner }}"
       TEMPLATE_REPO: healthcare-payments-saga-ops
     steps:
       - name: 1. Generate Repository from Golden Template

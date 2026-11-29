@@ -77,4 +77,4 @@ Non-negotiable gates; each is enforced by code plus a test or CI step, not by co
 
 ## Review gates
 
-`.github/CODEOWNERS` requires @jmwuerth sign-off on `AGENTS.md`, `src/Payments.Api/Guardrails/`, `.github/workflows/`, `sql/`, `Directory.Build.props`, `Directory.Packages.props`, and `**/packages.lock.json` — expect latency on guardrail, CI, ledger-schema, and dependency changes.
+`.github/CODEOWNERS` requires sign-off from the owner listed in that file on `AGENTS.md`, `src/Payments.Api/Guardrails/`, `.github/workflows/`, `sql/`, `Directory.Build.props`, `Directory.Packages.props`, and `**/packages.lock.json` — expect latency on guardrail, CI, ledger-schema, and dependency changes. Code owners must have write access in the repository to be assigned, so adopters of this template must replace the listed owner; copies do not request review from the template author by default.
