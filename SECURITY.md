@@ -7,9 +7,9 @@ This repository is a reference implementation, not a deployed service. Security 
 
 ## Reporting a vulnerability
 
-Do **not** open a public issue for a suspected vulnerability. Use GitHub's private
-[Security Advisory](https://github.com/jmwuerth/healthcare-payments-saga-ops/security/advisories/new)
-flow, or email the maintainer listed in `.github/CODEOWNERS`. Include:
+Do **not** open a public issue for a suspected vulnerability. Open a private
+security advisory in **this repository** (Settings → Security → Security advisories → New advisory),
+or contact the owner listed in `.github/CODEOWNERS`. Include:
 
 - the affected endpoint, file, or workflow;
 - reproduction steps (a `curl` command is ideal);

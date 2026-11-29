@@ -1,3 +1,6 @@
+# TEMPLATE: adopters must replace @jmwuerth with the new repository owner (must have write access).
+# GitHub does not assign code owners without write access, so copies of this template will not request
+# review from the template author.
 # Require Principal/Lead Engineer + AppSec sign-off on guardrails, CI/CD, SQL ledger schemas,
 # and the supply-chain surface (build props, central package versions, locked restores)
 /AGENTS.md @jmwuerth
