@@ -35,3 +35,4 @@ The comparison below shows how the current reference template differs from a **p
 * [ ] **Testcontainers & OpenTelemetry OTLP:** add `Testcontainers.MsSql` concurrency tests and OTLP exporters.
 * [ ] **Authentication & Tenant Scoping:** enforce JWT bearer auth and payer-tenant isolation on `/api/claims/*`.
 * [ ] **Analyzer Hardening:** enable `<AnalysisMode>All</AnalysisMode>` (CycloneDX SBOM generation is already in CI).
+* [ ] **Frontend audit gate:** restore `npm audit --audit-level=high` for dev dependencies once `pacote` supports `tar` 8; the current gate fails shipped deps at high and build tooling at critical, with the unfixable high `tar` finding accepted and documented in `SECURITY.md`.
