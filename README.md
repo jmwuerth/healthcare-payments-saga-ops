@@ -182,6 +182,15 @@ flowchart TD
 | **Failure & Rollback** | Abort requires every participant to be reachable and to honor the prepared vote; heuristic outcomes leave balances stranded. | `CompensateReservationAsync` restores reserved funds on any post-reservation failure and returns `409 Conflict` with liquidity fully restored (or `503 Service Unavailable` when the ACH circuit is open). |
 | **Retry Safety** | Retry semantics are coordinator-defined; duplicate commits after a timeout are a real double-charge risk. | Client-generated `ClaimId` idempotency keys make replays safe, single-flight coalescing collapses concurrent duplicates, and the Angular `exhaustMap` guard suppresses duplicate in-flight clicks. |
 
+> **Why not decouple ACH behind an acceptance queue?** The outbox makes event publication atomic with
+> the balance change; it does not queue the disbursement itself. Settlement stays on the request path
+> so the reservation lives only as long as the attempt: success → `Settled`, guardrail/ACH failure →
+> `Compensated` + `409`, open circuit → `Compensated` + `503` with `isTransient`. An asynchronous
+> acceptance queue would convert an ACH outage into a growing backlog of still-reserved balances;
+> this template chooses immediate consistency and bounded liquidity exposure over eventual
+> acceptance, with the timeout/reaper caveat documented in
+> [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md#why-ach-settlement-stays-synchronous).
+
 ### Event Semantics & Boundary Contracts
 
 Replacing synchronous 2PC calls with a Transactional Outbox eliminates **temporal coupling**, but downstream consumers remain bound by **semantic and behavioral contracts**:
