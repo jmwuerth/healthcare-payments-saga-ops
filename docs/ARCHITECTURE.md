@@ -42,6 +42,37 @@ sequenceDiagram
     end
 ```
 
+### Why ACH settlement stays synchronous
+
+The outbox decouples *event publication*, not the clearinghouse call. `POST /api/claims/settle`
+still invokes `SettleAchAsync` on the request path, and the reservation is released by
+`CompensateReservationAsync` before the response leaves the API — on a guardrail violation, an ACH
+rejection, or a `BrokenCircuitException`.
+
+We deliberately do **not** put ACH disbursement behind an asynchronous acceptance queue:
+
+* **Immediate consistency on the money path.** The caller learns the disbursement outcome in the
+  same round trip that reserved the funds. There is no window where the API has answered
+  "accepted" while the ledger still shows a provisional lock.
+* **Liquidity protection during an outage.** Funds move `Available → Reserved` only for the span of
+  the settlement attempt. When the ACH circuit is open the API fails fast, compensates, and returns
+  `503` with `isTransient: true`, so a payer's balance is not parked behind a backlog that only
+  drains after the clearinghouse recovers.
+* **Queueing moves the lock, it does not remove it.** An acceptance queue turns an ACH outage into an
+  unbounded backlog: every queued claim holds a reservation until a consumer reaches it, so a stalled
+  or poison message can hold liquidity indefinitely. That trades bounded request latency for
+  unbounded liquidity exposure.
+
+The price is availability: a slow ACH lengthens the request and can fail it (15 s request timeout
+→ `504`; 2 s per-attempt ACH timeout with jittered retries inside the circuit breaker). We accept
+that because a rejected request is recoverable with the same `ClaimId`, whereas an indefinitely
+reserved balance blocks every other provider paid by that payer.
+
+**Caveat.** Compensation runs on the guarded failure paths above. If the request is cancelled or the
+egress pipeline throws a timeout that is not a `BrokenCircuitException`, the reservation can outlive
+the request; production wiring adds the Stuck-Saga Reaper listed in
+[`ROADMAP.md`](ROADMAP.md) to reclaim `Reserved` sagas whose client is gone.
+
 ### Outbox relay semantics (implemented in-memory)
 
 `InMemoryOutboxStore` mirrors the SQL contract that `sql/001_init_ledger_and_outbox.sql` describes:
