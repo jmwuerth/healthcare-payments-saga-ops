@@ -50,3 +50,8 @@ rather than reportable issues:
 - A strict browser CSP (`script-src 'self'`, `connect-src 'self'`) in `frontend/src/index.html`.
 - Least-privilege SQL RBAC (`GRANT EXECUTE` only, `DENY` direct table access).
 - Jittered, partitioned edge rate limiting with `QueueLimit = 0`.
+- A layered frontend audit gate: shipped dependencies fail `npm audit --omit=dev --audit-level=high`,
+  while the full tree (including build tooling) fails on critical advisories. One high `tar`
+  (`< 8.0.2`) finding is accepted because it is reachable only through `@angular/cli` → `pacote`,
+  which pins `tar` `^7` and depends on the stream API that `tar` 8 removed; forcing 8.x breaks
+  Angular CLI package operations. This is tracked in `docs/ROADMAP.md`.
