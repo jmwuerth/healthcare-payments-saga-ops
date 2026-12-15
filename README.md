@@ -2,6 +2,14 @@
 
 [![CI quality gate](https://img.shields.io/badge/CI-see%20Actions-brightgreen.svg)](.github/workflows/ci-cd.yml)
 
+## TL;DR
+
+- **What it is:** A self-contained .NET 10 (C#) + Angular reference template for healthcare claim-payment settlement. It demonstrates safe payment workflows without requiring a database, message broker, or container runtime.
+- **Core patterns:** Saga orchestration with compensating refunds (instead of 2PC), idempotent `ClaimId` handling with single-flight coalescing, and non-blocking NDJSON ingestion using `System.IO.Pipelines` into a bounded `Channel<T>` (with backpressure/poison-frame quarantine).
+- **Safety & resilience:** Post-reservation compliance/ACH checks that compensate on failure; RFC 7807 `problem+json` outcomes (`409` business/compensation, `503` transient circuit-open); token-bucket admission control with jittered `429 Retry-After`.
+- **Governance & supply chain:** Guardrails-as-code + CODEOWNERS-gated high-risk paths, locked restores (`packages.lock.json`), analyzers with warnings-as-errors, tests/coverage floor, and CI security gates (CodeQL, dependency review, CycloneDX SBOMs).
+- **Quick start:** `dotnet run --project src/Payments.Api` (`http://localhost:5065`), then `scripts/demo.sh`; optional UI: `cd frontend && npm install && npm start`.
+
 A financial-engineering reference implementation and GitHub Repository Template built with **.NET 10 (C#)**, **T-SQL**, and **Angular**. It is deliberately self-contained: the runnable demo needs no database, broker, or container runtime.
 
 This repository demonstrates two core pillars required for high-throughput financial and healthcare payment systems:
