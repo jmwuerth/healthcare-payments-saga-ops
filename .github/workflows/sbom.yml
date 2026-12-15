@@ -25,6 +25,10 @@ jobs:
         run: dotnet list HealthcarePayments.sln package --vulnerable --include-transitive
       - name: Generate NuGet dependency inventory
         run: dotnet list HealthcarePayments.sln package --include-transitive --format json > nuget-packages.json
+      - name: Generate CycloneDX .NET SBOM
+        run: |
+          dotnet tool install --global CycloneDX --version 6.3.2
+          dotnet-CycloneDX HealthcarePayments.sln -o . -fn backend-sbom.cyclonedx -F Json -spv 1.7
       - name: Setup Node.js 24 LTS
         uses: actions/setup-node@v4
         with:
@@ -53,5 +57,6 @@ jobs:
           name: sbom-and-dependency-inventory
           path: |
             nuget-packages.json
+            backend-sbom.cyclonedx.json
             frontend/frontend-sbom.cyclonedx.json
           if-no-files-found: error

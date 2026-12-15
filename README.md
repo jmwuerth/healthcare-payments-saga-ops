@@ -257,6 +257,32 @@ To meet enterprise banking standards for AI-assisted development (`OpenCode` / `
 
 ---
 
+## CycloneDX SBOM & Supply-Chain Visibility
+
+CycloneDX SBOM generation is part of the automated CI/CD security gates (`.github/workflows/sbom.yml`, the **Supply Chain Audit** workflow), working alongside deterministic lockfiles, static analysis, and runtime defenses to secure the software supply chain.
+
+### How it fits into this repo's security stack
+
+- **Automated CI/CD gate:** The Supply Chain Audit workflow runs on pushes and pull requests to `main` (alongside `ci-cd.yml`, CodeQL, and Dependency Review). It generates CycloneDX SBOMs for the Angular frontend and the .NET solution, then uploads them with the NuGet dependency inventory as a build artifact for every verified build. The .NET dependency graph becomes machine-ingestible in standard CycloneDX format for SBOM scanners/VEX workflows, not just a `dotnet list` JSON inventory.
+- **Backed by deterministic lockfiles:** Before SBOMs are generated, the pipeline enforces strict lockfile integrity using `dotnet restore --locked-mode` (against committed SHA-512 `packages.lock.json` files) and `npm ci`. This guarantees the SBOMs reflect pinned, untampered NuGet and npm dependencies.
+- **Minimal dependency surface:** The backend (`Payments.Api`) is designed with a minimal runtime footprint—shipping with only a single runtime NuGet dependency (`Microsoft.Extensions.Http.Resilience`)—so the resulting dependency set stays small and easy to audit.
+- **Compile-time & browser defense-in-depth:** Beyond dependency tracking, the repo pairs SBOM generation with compile-time security analyzers (`SecurityCodeScan.VS2019` and `SonarAnalyzer.CSharp` with `-warnaserror`), dual-control `CODEOWNERS` rules on package and workflow files, and a strict frontend Content Security Policy (`connect-src 'self'`) to block data exfiltration if an upstream package is ever compromised.
+
+### How an SBOM improves security
+
+- **Faster vulnerability response:** When a major zero-day flaw is announced (such as Log4j), you can instantly search your SBOMs to see which applications use the affected package and version, cutting incident triage from days to seconds.
+- **Uncovering hidden "transitive" risks:** Modern apps pull in hundreds of indirect dependencies (libraries used by the libraries you chose). An SBOM exposes these buried components so vulnerabilities don't hide out of sight.
+- **Continuous automated monitoring:** Security scanners can ingest an SBOM and alert you the moment a newly discovered vulnerability affects an existing build—even if nobody has touched the code in months.
+- **Spotting compromised or unmaintained code:** By tracking exact versions, suppliers, and cryptographic hashes, an SBOM helps detect tampered packages (supply-chain attacks) and flags abandoned open-source libraries that no longer receive security patches.
+- **Cutting through false positives (with VEX):** Paired with Vulnerability Exploitability eXchange (VEX) data, teams can document whether a vulnerable library is actually reachable or exploitable in their specific setup, focusing engineering time on real threats.
+- **Pre-deployment guardrails:** Organizations can enforce automated policies in CI/CD pipelines to block software from shipping if its SBOM contains known critical vulnerabilities, banned components, or risky licenses.
+
+### What it doesn't do
+
+An SBOM is a diagnostic tool, not a shield. It won't block an attack on its own or find custom bugs in the code you wrote yourself—it only works when paired with active monitoring, patching workflows, and code security testing.
+
+---
+
 ## Using This Repository as a Team Template
 
 Engineers can scaffold a new compliant microservice inheriting `AGENTS.md`, `CODEOWNERS`, OpenTelemetry `ActivitySource` tracing, and CI quality gates from Day 1. Replace `<template-owner>` with the account that published the template, then follow [the template setup checklist](docs/TEMPLATE_SETUP.md):
