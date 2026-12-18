@@ -68,10 +68,16 @@ The price is availability: a slow ACH lengthens the request and can fail it (15 
 that because a rejected request is recoverable with the same `ClaimId`, whereas an indefinitely
 reserved balance blocks every other provider paid by that payer.
 
-**Caveat.** Compensation runs on the guarded failure paths above. If the request is cancelled or the
-egress pipeline throws a timeout that is not a `BrokenCircuitException`, the reservation can outlive
-the request; production wiring adds the Stuck-Saga Reaper listed in
-[`ROADMAP.md`](ROADMAP.md) to reclaim `Reserved` sagas whose client is gone.
+**Caveat and reconciliation.** Compensation runs on the guarded failure paths above. If the request is
+cancelled or the process crashes mid-flight, a saga can remain `Reserved`. `SagaReconciliationWorker`
+periodically scans stale `Reserved` sagas (age is only an eligibility guard) and queries clearinghouse
+status as the source of truth:
+
+- `Settled` (confirmed) -> mark local saga `Settled` and emit `ClaimSettled.v1` (**no second ACH settlement**).
+- `Failed` / `NotFound` (confirmed not disbursed) -> compensate reservation and emit `ClaimCompensated.v1`.
+- `Pending` / `Unknown` / lookup error -> **conservative no-op** (leave `Reserved`, retry later).
+
+This is status-driven reconciliation, not age-only compensation.
 
 ### Outbox relay semantics (implemented in-memory)
 

@@ -1,4 +1,6 @@
+using System.Net;
 using System.Net.Http.Json;
+using System.Text.Json;
 using Payments.Api.Sagas;
 
 namespace Payments.Api.Hosting;
@@ -26,6 +28,39 @@ public sealed class HttpClearinghouseGateway(
         return SettleOverHttpAsync(sagaId, providerNpi, amount, ct);
     }
 
+    public async Task<ClearinghouseStatusResult> GetSettlementStatusAsync(Guid sagaId, Guid claimId, CancellationToken ct)
+    {
+        if (string.IsNullOrWhiteSpace(_baseUrl))
+        {
+            return await deterministicFallback.GetSettlementStatusAsync(sagaId, claimId, ct);
+        }
+
+        try
+        {
+            using HttpResponseMessage response = await http.GetAsync($"/ach/settlements/{sagaId}", ct);
+            if (response.StatusCode == HttpStatusCode.NotFound)
+                return new ClearinghouseStatusResult(ClearinghouseSettlementStatus.NotFound);
+
+            if (!response.IsSuccessStatusCode)
+                return new ClearinghouseStatusResult(ClearinghouseSettlementStatus.Unknown, $"http:{(int)response.StatusCode}");
+
+            StatusDto? dto = await response.Content.ReadFromJsonAsync<StatusDto>(cancellationToken: ct);
+            return dto?.Status?.Trim().ToLowerInvariant() switch
+            {
+                "settled" => new ClearinghouseStatusResult(ClearinghouseSettlementStatus.Settled, dto.Reference),
+                "failed" => new ClearinghouseStatusResult(ClearinghouseSettlementStatus.Failed, dto.Reference),
+                "notfound" or "not_found" => new ClearinghouseStatusResult(ClearinghouseSettlementStatus.NotFound, dto.Reference),
+                "pending" or "processing" => new ClearinghouseStatusResult(ClearinghouseSettlementStatus.Pending, dto.Reference),
+                _ => new ClearinghouseStatusResult(ClearinghouseSettlementStatus.Unknown, dto?.Status)
+            };
+        }
+        catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or JsonException)
+        {
+            // Conservative fallback: never compensate/settle on uncertain lookup.
+            return new ClearinghouseStatusResult(ClearinghouseSettlementStatus.Unknown, ex.GetType().Name);
+        }
+    }
+
     private async Task<bool> SettleOverHttpAsync(Guid sagaId, string providerNpi, decimal amount, CancellationToken ct)
     {
         using var response = await http.PostAsJsonAsync(
@@ -34,4 +69,6 @@ public sealed class HttpClearinghouseGateway(
             ct);
         return response.IsSuccessStatusCode;
     }
+
+    private sealed record StatusDto(string? Status, string? Reference);
 }

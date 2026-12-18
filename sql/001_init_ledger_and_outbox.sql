@@ -33,6 +33,13 @@ CREATE TABLE dbo.OutboxMessages (
 CREATE INDEX IX_Outbox_Unprocessed ON dbo.OutboxMessages (CreatedAt)
 INCLUDE (MessageId, EventType, AggregateId, Payload, TraceId)
 WHERE ProcessedAt IS NULL;
+
+-- Status-driven reconciliation poll: age is an eligibility guard only.
+-- Reconcile by confirmed clearinghouse status (Settled => mark settled; Failed/NotFound => compensate;
+-- Pending/Unknown => no-op). Never compensate by age alone. In production use UPDLOCK, READPAST, ROWLOCK.
+CREATE INDEX IX_ClaimPaymentSagas_StaleReserved ON dbo.ClaimPaymentSagas (CreatedAt)
+INCLUDE (SagaId, ClaimId, PayerId, ProviderNpi, Amount, TraceId)
+WHERE Status = 1;
 GO
 
 CREATE OR ALTER PROCEDURE dbo.usp_ReserveClaimFundsWithOutbox

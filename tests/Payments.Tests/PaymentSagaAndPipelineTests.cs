@@ -160,11 +160,15 @@ public sealed class PaymentSagaAndPipelineTests
     private sealed class AlwaysApproveClearinghouse : IClearinghouseGateway
     {
         public Task<bool> SettleAchAsync(Guid sagaId, string providerNpi, decimal amount, CancellationToken ct) => Task.FromResult(true);
+        public Task<ClearinghouseStatusResult> GetSettlementStatusAsync(Guid sagaId, Guid claimId, CancellationToken ct) =>
+            Task.FromResult(new ClearinghouseStatusResult(ClearinghouseSettlementStatus.Settled));
     }
 
     private sealed class AlwaysRejectClearinghouse : IClearinghouseGateway
     {
         public Task<bool> SettleAchAsync(Guid sagaId, string providerNpi, decimal amount, CancellationToken ct) => Task.FromResult(false);
+        public Task<ClearinghouseStatusResult> GetSettlementStatusAsync(Guid sagaId, Guid claimId, CancellationToken ct) =>
+            Task.FromResult(new ClearinghouseStatusResult(ClearinghouseSettlementStatus.Failed));
     }
 
     private sealed class CountingClearinghouse : IClearinghouseGateway
@@ -178,6 +182,8 @@ public sealed class PaymentSagaAndPipelineTests
             Interlocked.Increment(ref _callCount);
             return Task.FromResult(true);
         }
+        public Task<ClearinghouseStatusResult> GetSettlementStatusAsync(Guid sagaId, Guid claimId, CancellationToken ct) =>
+            Task.FromResult(new ClearinghouseStatusResult(ClearinghouseSettlementStatus.Settled));
     }
 
     private sealed class FailOnceThenApproveClearinghouse : IClearinghouseGateway
@@ -188,5 +194,7 @@ public sealed class PaymentSagaAndPipelineTests
 
         public Task<bool> SettleAchAsync(Guid sagaId, string providerNpi, decimal amount, CancellationToken ct)
             => Task.FromResult(Interlocked.Increment(ref _callCount) > 1);
+        public Task<ClearinghouseStatusResult> GetSettlementStatusAsync(Guid sagaId, Guid claimId, CancellationToken ct) =>
+            Task.FromResult(new ClearinghouseStatusResult(ClearinghouseSettlementStatus.Unknown));
     }
 }

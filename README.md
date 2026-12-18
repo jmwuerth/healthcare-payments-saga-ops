@@ -7,6 +7,7 @@
 - **What it is:** A self-contained .NET 10 (C#) + Angular reference template for healthcare claim-payment settlement. It demonstrates safe payment workflows without requiring a database, message broker, or container runtime.
 - **Core patterns:** Saga orchestration with compensating refunds (instead of 2PC); idempotent `ClaimId` (client idempotency key: rotated on successful **200 OK**, preserved on **409 Conflict** for safe retries; server correlates work via **Saga ID**, requests via **Trace ID**) with single-flight coalescing; and non-blocking NDJSON ingestion using `System.IO.Pipelines` into a bounded `Channel<T>` (backpressure/poison-frame quarantine). The Angular demo uses `exhaustMap` so rapid clicks send one in-flight `POST /api/claims/settle` (visible in DevTools Network), showing key rotation vs preserved-key retries.
 - **Safety & resilience:** Post-reservation compliance/ACH checks that compensate on failure; RFC 7807 `problem+json` outcomes (`409` business/compensation, `503` transient circuit-open); token-bucket admission control with jittered `429 Retry-After`.
+- **Stuck-saga reconciliation:** A periodic background worker scans stale `Reserved` sagas, queries clearinghouse settlement status, and converges state only on confirmed outcomes (mark `Settled` on confirmed settlement; compensate on confirmed not-found/failed). Unknown/pending lookups are a conservative no-op fallback (never age-only compensation, never a second ACH settlement).
 - **Governance & supply chain:** Guardrails-as-code + CODEOWNERS-gated high-risk paths, locked restores (`packages.lock.json`), analyzers with warnings-as-errors, tests/coverage floor, and CI security gates (CodeQL, dependency review, CycloneDX SBOMs).
 - **Quick start:** `dotnet run --project src/Payments.Api` (`http://localhost:5065`), then `scripts/demo.sh`; optional UI: `cd frontend && npm install && npm start`.
 
@@ -187,7 +188,7 @@ flowchart TD
 | --- | --- | --- |
 | **Locking & Contention** | Enlists every resource manager; locks are held network-wide until the coordinator commits or aborts, so one slow participant blocks unrelated claims. | Single local T-SQL transaction applying the semantic lock `AvailableBalance` → `ReservedBalance`; no lock survives the commit. |
 | **Event Atomicity** | No guarantee that the commit and the downstream event publish both succeed; a crash between them silently loses the event. | `ClaimFundsReserved.v1` is written to the outbox in the **same** local commit as the balance mutation. The runnable demo uses `InMemoryOutboxStore`; `sql/001_init_ledger_and_outbox.sql` shows the equivalent single-transaction `dbo.OutboxMessages` write. |
-| **Failure & Rollback** | Abort requires every participant to be reachable and to honor the prepared vote; heuristic outcomes leave balances stranded. | `CompensateReservationAsync` restores reserved funds on any post-reservation failure and returns `409 Conflict` with liquidity fully restored (or `503 Service Unavailable` when the ACH circuit is open). |
+| **Failure & Rollback** | Abort requires every participant to be reachable and to honor the prepared vote; heuristic outcomes leave balances stranded. | `CompensateReservationAsync` restores reserved funds on any post-reservation failure and returns `409 Conflict` with liquidity fully restored (or `503 Service Unavailable` when the ACH circuit is open). A status-driven reconciliation worker also converges stale `Reserved` sagas using confirmed clearinghouse status (never age-only compensation). |
 | **Retry Safety** | Retry semantics are coordinator-defined; duplicate commits after a timeout are a real double-charge risk. | Client-generated `ClaimId` idempotency keys make replays safe, single-flight coalescing collapses concurrent duplicates, and the Angular `exhaustMap` guard suppresses duplicate in-flight clicks. |
 
 > **Why not decouple ACH behind an acceptance queue?** The outbox makes event publication atomic with
@@ -196,8 +197,9 @@ flowchart TD
 > `Compensated` + `409`, open circuit → `Compensated` + `503` with `isTransient`. An asynchronous
 > acceptance queue would convert an ACH outage into a growing backlog of still-reserved balances;
 > this template chooses immediate consistency and bounded liquidity exposure over eventual
-> acceptance, with the timeout/reaper caveat documented in
-> [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md#why-ach-settlement-stays-synchronous).
+> acceptance. For the crash/cancel timeout window, a background reconciliation worker queries
+> clearinghouse status and applies only confirmed outcomes (or makes no change on unknown/pending);
+> see [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md#why-ach-settlement-stays-synchronous).
 
 ### Event Semantics & Boundary Contracts
 
