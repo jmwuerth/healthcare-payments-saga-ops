@@ -147,5 +147,8 @@ public sealed class ResilienceAndThunderingHerdTests
             await Task.Delay(50, ct);
             return true;
         }
+
+        public Task<ClearinghouseStatusResult> GetSettlementStatusAsync(Guid sagaId, Guid claimId, CancellationToken ct) =>
+            Task.FromResult(new ClearinghouseStatusResult(ClearinghouseSettlementStatus.Settled));
     }
 }

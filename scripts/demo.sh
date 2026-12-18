@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# End-to-end demo: success, compensation, idempotent replay, poison quarantine, load shedding.
+# End-to-end demo: success, compensation, replay, poison quarantine, load shedding, status-driven reconciliation.
 # Usage: scripts/demo.sh [--no-start]
 set -euo pipefail
 
@@ -94,7 +94,22 @@ seq 1 150 | xargs -P 50 -I{} curl -s -o /dev/null -w '%{http_code}\n' \
   | sort | uniq -c | sed 's/^/  /'
 
 echo
-echo "== 6. Outbox relay: events written in the reservation transaction ========"
+echo "== 6. Status-driven reconciliation: stuck Reserved + NotFound => compensated ="
+curl -s -X POST "$BASE_URL/api/demo/simulate-stuck-reservation" \
+  -H 'Content-Type: application/json' \
+  -d '{"amount":250,"providerNpi":"1234567890","ageSeconds":300,"clearinghouseStatus":"NotFound","traceId":"demo-reconcile"}' \
+  > /tmp/demo-stuck.json
+SAGA_ID=$(python3 -c 'import json; print(json.load(open("/tmp/demo-stuck.json"))["sagaId"])' 2>/dev/null || true)
+echo "stuck saga: ${SAGA_ID:-unknown} (Reserved, funds held)"
+curl -s -X POST "$BASE_URL/api/demo/reconciliation/run" > /tmp/demo-reconcile.json
+echo "reconciliation: $(cat /tmp/demo-reconcile.json)"
+if [ -n "$SAGA_ID" ]; then
+  echo "saga after: $(curl -s "$BASE_URL/api/sagas/$SAGA_ID")"
+fi
+echo "available balance: $(balance)  (restored after confirmed NotFound)"
+
+echo
+echo "== 7. Outbox relay: events written in the reservation transaction ========"
 curl -s "$BASE_URL/api/demo/outbox" \
   | python3 -c 'import json,sys
 rows = json.load(sys.stdin)

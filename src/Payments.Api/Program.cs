@@ -42,6 +42,8 @@ builder.Services.AddSingleton<IOutboxStore>(sp => sp.GetRequiredService<InMemory
 builder.Services.AddSingleton<ClaimPaymentSagaOrchestrator>();
 builder.Services.AddHostedService<ClaimSagaConsumerWorker>();
 builder.Services.AddHostedService<OutboxRelayWorker>();
+builder.Services.AddSingleton<SagaReconciliationWorker>();
+builder.Services.AddHostedService(sp => sp.GetRequiredService<SagaReconciliationWorker>());
 
 // Makes the ActivitySources observable: trace ids become real W3C ids instead of echoed client values.
 builder.Services.AddHostedService<ActivityListenerHostedService>();
@@ -159,6 +161,71 @@ if (app.Environment.IsDevelopment())
     });
 
     app.MapGet("/api/demo/outbox", (InMemoryOutboxStore outbox) => Results.Ok(outbox.Snapshot()));
+
+    // Deterministic reconciliation demo: create a stuck Reserved saga, then reconcile once.
+    app.MapPost("/api/demo/simulate-stuck-reservation", async (
+        StuckReservationRequest? request,
+        InMemoryPaymentLedgerStore ledger,
+        SimulatedClearinghouseGateway simulator,
+        IOutboxStore outbox,
+        IConfiguration configuration,
+        CancellationToken ct) =>
+    {
+        Guid claimId = request?.ClaimId ?? Guid.NewGuid();
+        Guid payerId = request?.PayerId ?? DemoDataSeeder.PrimaryPayerId;
+        decimal amount = request?.Amount ?? 250m;
+        string providerNpi = request?.ProviderNpi ?? "1234567890";
+        string traceId = request?.TraceId ?? "demo-stuck";
+        int ageSeconds = request?.AgeSeconds ?? 180;
+        var status = Enum.TryParse<ClearinghouseSettlementStatus>(request?.ClearinghouseStatus, ignoreCase: true, out var parsed)
+            ? parsed
+            : ClearinghouseSettlementStatus.NotFound;
+
+        var created = ledger.TryCreateStuckReservedSagaForDemo(
+            claimId,
+            payerId,
+            providerNpi,
+            amount,
+            traceId,
+            DateTimeOffset.UtcNow.AddSeconds(-Math.Abs(ageSeconds)));
+
+        if (created is null)
+        {
+            return Results.Conflict(new { error = "Could not create stuck reservation (duplicate claimId or insufficient liquidity)." });
+        }
+
+        simulator.SetStatus(created.Value.Record.SagaId, claimId, status);
+        await outbox.EnqueueAsync(
+            claimId,
+            ClaimPaymentSagaOrchestrator.FundsReservedEvent,
+            System.Text.Json.JsonSerializer.Serialize(new
+            {
+                sagaId = created.Value.Record.SagaId,
+                claimId,
+                payerId,
+                amount,
+                state = (int)SagaState.Reserved,
+                failureReason = (string?)null
+            }),
+            traceId,
+            ct);
+
+        return Results.Ok(new
+        {
+            created.Value.Record.SagaId,
+            created.Value.Record.ClaimId,
+            payerId,
+            availableBalance = ledger.GetBalance(payerId),
+            clearinghouseStatus = status.ToString(),
+            note = "Reserved saga created without ACH settlement. Run /api/demo/reconciliation/run to apply status-driven reconciliation."
+        });
+    });
+
+    app.MapPost("/api/demo/reconciliation/run", async (SagaReconciliationWorker worker, CancellationToken ct) =>
+    {
+        ReconciliationBatchResult result = await worker.ReconcileOnceAsync(ct);
+        return Results.Ok(result);
+    });
 }
 
 await app.RunAsync();
@@ -189,3 +256,22 @@ static ProblemDetails BuildProblem(SagaExecutionRecord result)
     problem.Extensions["saga"] = result;
     return problem;
 }
+
+// Exposed for WebApplicationFactory-based integration tests.
+public partial class Program
+{
+    protected Program() { }
+}
+
+// S3903: top-level program host file; record kept local for demo endpoint binding.
+#pragma warning disable S3903
+internal sealed record StuckReservationRequest(
+    Guid? ClaimId,
+    Guid? PayerId,
+    decimal? Amount,
+    string? ProviderNpi,
+    string? TraceId,
+    int? AgeSeconds,
+    string? ClearinghouseStatus);
+#pragma warning restore S3903
+

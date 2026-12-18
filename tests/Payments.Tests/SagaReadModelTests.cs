@@ -81,11 +81,15 @@ public sealed class SagaReadModelTests
     {
         public Task<bool> SettleAchAsync(Guid sagaId, string providerNpi, decimal amount, CancellationToken ct) =>
             Task.FromResult(true);
+        public Task<ClearinghouseStatusResult> GetSettlementStatusAsync(Guid sagaId, Guid claimId, CancellationToken ct) =>
+            Task.FromResult(new ClearinghouseStatusResult(ClearinghouseSettlementStatus.Settled));
     }
 
     private sealed class RejectGateway : IClearinghouseGateway
     {
         public Task<bool> SettleAchAsync(Guid sagaId, string providerNpi, decimal amount, CancellationToken ct) =>
             Task.FromResult(false);
+        public Task<ClearinghouseStatusResult> GetSettlementStatusAsync(Guid sagaId, Guid claimId, CancellationToken ct) =>
+            Task.FromResult(new ClearinghouseStatusResult(ClearinghouseSettlementStatus.Failed));
     }
 }
