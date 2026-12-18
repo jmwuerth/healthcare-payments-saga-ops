@@ -26,6 +26,8 @@ What it does (`scripts/demo.sh`):
 - Waits for `/health`, then seeds demo payer liquidity (`POST /api/demo/seed`).
 - Runs the scenarios and prints each result: happy-path settle (200), idempotent replay of the same `claimId` (200, balance unchanged), compensation for an NPI starting with `999` (409, funds restored), poison NDJSON frame quarantine (202 with queued/rejected counts), a 150-request burst (429s from rate limiting), status-driven reconciliation of a stuck reservation, and an outbox summary.
 
+> **Note (demo NPI `999...`):** In this demo, an NPI starting with `999` (e.g., `9990000000`) is a deterministic test trigger in `SimulatedClearinghouseGateway` (`StartsWith("999")`), not a real-world NPI validation rule. It simulates an ACH/clearinghouse rejection after reservation so the saga compensates and returns `409` with funds restored. The compliance guardrail only requires a 10-digit numeric NPI; it does not perform Luhn or NPPES validation.
+
 You can override the target with `BASE_URL=...` (and `PAYER_ID=...`) if needed.
 
 ## Manual / interactive option
