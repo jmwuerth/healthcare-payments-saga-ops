@@ -11,6 +11,87 @@
 - **Governance & supply chain:** Guardrails-as-code + CODEOWNERS-gated high-risk paths, locked restores (`packages.lock.json`), analyzers with warnings-as-errors, tests/coverage floor, and CI security gates (CodeQL, dependency review, CycloneDX SBOMs).
 - **Quick start:** `dotnet run --project src/Payments.Api` (`http://localhost:5065`), then `scripts/demo.sh`; optional UI: `cd frontend && npm install && npm start`.
 
+### The demo (Saga and reconciliation)
+
+#### Quickest way (scripted)
+
+From the repo root (requires the .NET 10 SDK pinned by `global.json`):
+
+```bash
+scripts/demo.sh
+```
+
+What it does (`scripts/demo.sh`):
+- If nothing is listening on `http://localhost:5065`, it starts `Payments.Api` in the background (`dotnet run --project src/Payments.Api --configuration Release`, log: `/tmp/payments-api-demo.log`).
+- Waits for `/health`, then seeds demo payer liquidity (`POST /api/demo/seed`).
+- Runs the scenarios and prints each result: happy-path settle (200), idempotent replay of the same `claimId` (200, balance unchanged), compensation for an NPI starting with `999` (409, funds restored), poison NDJSON frame quarantine (202 with queued/rejected counts), a 150-request burst (429s from rate limiting), status-driven reconciliation of a stuck reservation, and an outbox summary.
+
+You can override the target with `BASE_URL=...` (and `PAYER_ID=...`) if needed.
+
+## Manual / interactive option
+
+```bash
+# Terminal 1: start the API (Development seeds payer liquidity)
+dotnet run --project src/Payments.Api
+# -> http://localhost:5065
+```
+
+```bash
+# Terminal 2: run the scripted walkthrough against the running API
+scripts/demo.sh
+```
+
+## Optional Angular UI
+
+With the API running on `:5065`:
+
+```bash
+cd frontend
+npm install
+npm start
+```
+
+This proxies `/api` to `http://localhost:5065` (see `frontend/proxy.conf.json`). For an offline UI without the .NET API, use `npm run start:mock` (200 mock) or `npm run start:mock:409` (compensation mock) on `:3000`.
+
+#### Output from running `scripts/demo.sh`
+
+```text
+Starting Payments.Api on http://localhost:5065 ...
+
+== 0. Seed payer liquidity ==============================================
+available balance: {"payerId":"11111111-1111-1111-1111-111111111111","availableBalance":5000000}
+
+== 1. Happy path: settle a compliant claim ==============================
+HTTP 200  {"sagaId":"2bcda10f-e34f-4228-a70b-d187a5924817","claimId":"17698d37-b025-42fc-b6e8-93c8619123ef","amount":12500,"state":2,"traceId":"c9c81541e18caef353a142e3d569cf57","failureReason":null,"isTransient":false}
+available balance: {"payerId":"11111111-1111-1111-1111-111111111111","availableBalance":4987500}
+
+== 2. Idempotent replay: same ClaimId, no second ACH call ===============
+HTTP 200  {"sagaId":"2bcda10f-e34f-4228-a70b-d187a5924817","claimId":"17698d37-b025-42fc-b6e8-93c8619123ef","amount":12500,"state":2,"traceId":"c9c81541e18caef353a142e3d569cf57","failureReason":null,"isTransient":false}
+available balance: {"payerId":"11111111-1111-1111-1111-111111111111","availableBalance":4987500}  (unchanged)
+
+== 3. Compensation: ACH rejects NPI starting with 999 ===================
+HTTP 409  {"type":"https://httpstatuses.io/409","title":"Saga compensated","status":409,"detail":"Clearinghouse settlement rejected","instance":"/api/claims/2f881dd7-7748-4022-bbeb-443d03316f76","failureReason":"Clearinghouse settlement rejected","state":3,"isTransient":false,"sagaId":"6dcf355f-130e-4545-acdb-cbfb780baac1","claimId":"2f881dd7-7748-4022-bbeb-443d03316f76","amount":250,"traceId":"3d1256bb193e4aef1cc1fb96ea0dc5a8","saga":{"sagaId":"6dcf355f-130e-4545-acdb-cbfb780baac1","claimId":"2f881dd7-7748-4022-bbeb-443d03316f76","amount":250,"state":3,"traceId":"3d1256bb193e4aef1cc1fb96ea0dc5a8","failureReason":"Clearinghouse settlement rejected","isTransient":false}}
+available balance: {"payerId":"11111111-1111-1111-1111-111111111111","availableBalance":4987500}  (restored)
+
+== 4. Poison-frame quarantine: one bad NDJSON line, batch still 202 ======
+HTTP 202  {"queued":1,"rejected":1,"total":2}
+
+== 5. Thundering herd: 150 concurrent requests ==========================
+   120 200
+    30 429
+
+== 6. Status-driven reconciliation: stuck Reserved + NotFound => compensated =
+stuck saga: 6b46af7b-88da-43ce-b490-4835046a178d (Reserved, funds held)
+reconciliation: {"candidates":1,"settled":0,"compensated":1,"skippedUnknown":0}
+saga after: {"sagaId":"6b46af7b-88da-43ce-b490-4835046a178d","claimId":"de0f13e2-dec5-47ef-9db2-25b2527b9cca","amount":250,"state":3,"traceId":"demo-reconcile","failureReason":"Clearinghouse confirmed no settlement received (reconciliation)","isTransient":false}
+available balance: {"payerId":"11111111-1111-1111-1111-111111111111","availableBalance":4987489}  (restored after confirmed NotFound)
+
+== 7. Outbox relay: events written in the reservation transaction ========
+  10 events, 10 relayed
+
+Done.
+```
+
 A financial-engineering reference implementation and GitHub Repository Template built with **.NET 10 (C#)**, **T-SQL**, and **Angular**. It is deliberately self-contained: the runnable demo needs no database, broker, or container runtime.
 
 This repository demonstrates two core pillars required for high-throughput financial and healthcare payment systems:
@@ -33,7 +114,8 @@ This repository demonstrates two core pillars required for high-throughput finan
 ├── frontend/
 │   ├── mock-api.mjs                  # Cross-platform Node mock API (200 OK / 409 Conflict)
 │   ├── package.json                  # Angular 20 workspace + concurrently scripts
-│   ├── proxy.conf.json               # Forwards /api to http://localhost:3000
+│   ├── proxy.conf.json               # Forwards /api to http://localhost:5065 (real Payments.Api)
+│   ├── proxy.mock.conf.json          # Forwards /api to http://localhost:3000 (offline mock)
 │   └── src/
 │       ├── index.html                # Mounts <app-claim-settlement>
 │       ├── main.ts                   # Bootstrap with provideHttpClient()
@@ -45,9 +127,13 @@ This repository demonstrates two core pillars required for high-throughput finan
 │   ├── Guardrails/
 │   │   └── PaymentComplianceGuardrail.cs # Deterministic policy & NPI invariants
 │   ├── Hosting/
+│   │   ├── AchResiliencePipeline.cs      # Jittered retry + circuit breaker for ACH egress
 │   │   ├── ActivityListenerHostedService.cs # Real W3C trace ids for saga + ingest spans
 │   │   ├── ClaimSagaConsumerWorker.cs    # Drains the bounded channel
-│   │   └── DemoDataSeeder.cs             # Development-only payer liquidity
+│   │   ├── DemoDataSeeder.cs             # Development-only payer liquidity
+│   │   ├── HttpClearinghouseGateway.cs   # ACH client (falls back to simulator when BaseUrl unset)
+│   │   ├── SagaReconciliationWorker.cs   # Status-driven reconciliation for stale Reserved sagas
+│   │   └── SimulatedClearinghouseGateway.cs # Deterministic ACH + reconciliation status simulator
 │   ├── Outbox/
 │   │   ├── IOutboxStore.cs               # Leased, fenced in-memory outbox
 │   │   └── OutboxRelayWorker.cs          # PeriodicTimer relay with fencing tokens
@@ -55,15 +141,16 @@ This repository demonstrates two core pillars required for high-throughput finan
 │   │   └── ClaimStreamIngestor.cs        # Pipelines + bounded channel + poison quarantine
 │   ├── Sagas/
 │   │   └── ClaimPaymentSagaOrchestrator.cs # Saga coordinator + compensating refunds
-│   └── Program.cs                        # Minimal API, health, read model, demo seeding
+│   └── Program.cs                        # Minimal API, health, read model, demo/reconciliation endpoints
 ├── scripts/
-│   └── demo.sh                           # 200 / 409 / replay / poison / 429 walkthrough
+│   └── demo.sh                           # 200 / 409 / replay / poison / 429 / reconciliation walkthrough
 ├── tests/Payments.Tests/
 │   ├── PaymentSagaAndPipelineTests.cs    # Race-condition, compensation & replay tests
 │   ├── ResilienceAndThunderingHerdTests.cs # 429, circuit breaker, coalescing
 │   ├── ClaimStreamIngestorTests.cs       # Poison frames, trailing frame, CRLF
 │   ├── OutboxRelayTests.cs               # Lease, fencing token, dead-letter
 │   ├── SagaReadModelTests.cs             # Read model + outbox integration
+│   ├── SagaReconciliationWorkerTests.cs  # Status-driven stale-saga convergence tests
 │   └── ApiSurfaceTests.cs                # HTTP status mapping and ProblemDetails
 └── AGENTS.md                             # AI coding assistant constraints (OpenCode / Copilot)
 ```
@@ -174,6 +261,7 @@ flowchart TD
 * **Deterministic AI & Policy Guardrails (`PaymentComplianceGuardrail.cs`):** Enforces strict financial ceilings (`$250,000` automated limit) and 10-digit NPI validation after reservation, so a violation triggers compensation rather than an early reject.
 * **Transactional Outbox Relay (`src/Payments.Api/Outbox/`):** Every state transition writes `ClaimFundsReserved.v1`, `ClaimSettled.v1` or `ClaimCompensated.v1` to an in-memory outbox. `OutboxRelayWorker` claims a batch under a 30-second lease and completes it with a fencing token, so a worker that stalls past its lease cannot overwrite a row another replica reclaimed. `GET /api/demo/outbox` exposes the rows in Development.
 * **Read Model & Real Tracing (`Program.cs`, `ActivityListenerHostedService.cs`):** `GET /api/payers/{id}/balance` and `GET /api/sagas/{id}` expose ledger state. An `ActivityListener` makes the `ActivitySource`s real, so the returned `traceId` is a server-generated W3C id rather than the client's echoed value.
+* **Status-Driven Reconciliation (`SagaReconciliationWorker.cs`, `ClaimPaymentSagaOrchestrator.cs`):** A periodic worker scans stale `Reserved` sagas and queries clearinghouse settlement status. Confirmed `Settled` converges the saga to settled locally (no second ACH call) and emits the outbox event; confirmed `Failed/NotFound` compensates and emits the outbox event; `Pending/Unknown` or lookup errors are a conservative no-op (never age-only compensation). Development demo endpoints (`/api/demo/simulate-stuck-reservation`, `/api/demo/reconciliation/run`) make the flow deterministic.
 * **Frontend Idempotency (`claim-settlement.component.ts`):** Uses RxJS `exhaustMap` and Angular Signals to drop duplicate clicks while a Saga is in flight, rotating a client-side UUID `claimId` upon settlement.
 * **Anti-Thundering-Herd Resilience (`Program.cs`, `AchResiliencePipeline.cs`, `ClaimPaymentSagaOrchestrator.cs`):** A `PaymentIngressPolicy` token bucket, partitioned per client, (`QueueLimit = 0`) sheds overload with `429 Too Many Requests`, a `problem+json` body and a cryptographically jittered `Retry-After` (1–5 s); the ACH client is wrapped in `AchClearinghouseGuard` (decorrelated-jitter exponential retries, `FailureRatio = 0.5` circuit breaker, 2 s per-attempt timeout); and concurrent retries for one `ClaimId` are coalesced single-flight, so 50 duplicate posts produce exactly one clearinghouse call.
 * **Supply-Chain & Blast-Radius Gates (`Directory.Build.props`, `Directory.Packages.props`, `sql/001_init_ledger_and_outbox.sql`, `frontend/src/index.html`):** Central package management with committed `packages.lock.json` files and `--locked-mode` restores; `latest-recommended` analyzers plus pinned private `SecurityCodeScan` / `SonarAnalyzer` with warnings-as-errors; least-privilege SQL RBAC (`GRANT EXECUTE` only, `DENY` direct table access); and a strict CSP meta tag that blocks third-party scripts and unauthorized data exfiltration.
