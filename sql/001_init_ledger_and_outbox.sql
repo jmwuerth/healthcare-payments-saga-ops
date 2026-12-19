@@ -1,3 +1,7 @@
+SET ANSI_NULLS ON;
+SET QUOTED_IDENTIFIER ON;
+GO
+
 -- Healthcare Provider Claim Payments: Tenant-Isolated Atomic Reservation + Transactional Outbox
 -- Reference-only T-SQL: the runnable API uses the in-memory ledger/outbox. This script documents
 -- the production schema shape, including composite tenant keys and optional Row-Level Security.
@@ -14,7 +18,7 @@ CREATE TABLE dbo.PayerAccounts (
 
 CREATE TABLE dbo.ClaimPaymentSagas (
     SagaId UNIQUEIDENTIFIER PRIMARY KEY,
-    TenantId UNIQUEIDENTIFIER NOT NULL REFERENCES dbo.PayerAccounts(TenantId),
+    TenantId UNIQUEIDENTIFIER NOT NULL,
     ClaimId UNIQUEIDENTIFIER NOT NULL, -- Client-generated idempotency key, scoped to TenantId
     PayerId UNIQUEIDENTIFIER NOT NULL,
     ProviderNpi VARCHAR(10) NOT NULL,
