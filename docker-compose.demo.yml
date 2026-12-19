@@ -14,6 +14,7 @@
 services:
   sql:
     image: ${SQL_IMAGE:-mcr.microsoft.com/mssql/server:2022-latest}
+    platform: ${SQL_PLATFORM:-linux/amd64}
     container_name: payments-demo-sql
     environment:
       ACCEPT_EULA: "Y"
@@ -36,6 +37,7 @@ services:
   # sqlcmd runs inside the SQL image; no Homebrew mssql-tools install on the MacBook host.
   sql-init:
     image: ${SQL_IMAGE:-mcr.microsoft.com/mssql/server:2022-latest}
+    platform: ${SQL_PLATFORM:-linux/amd64}
     container_name: payments-demo-sql-init
     environment:
       MSSQL_SA_PASSWORD: ${MSSQL_SA_PASSWORD:?Set MSSQL_SA_PASSWORD to a demo-only SQL Server-compatible value}
@@ -45,11 +47,17 @@ services:
       sql:
         condition: service_healthy
     entrypoint: ["/bin/bash", "-c"]
-    command: >
-      /opt/mssql-tools18/bin/sqlcmd -S sql -U sa -P "$$MSSQL_SA_PASSWORD" -C
-      -Q "IF DB_ID('Payments') IS NULL CREATE DATABASE Payments;" &&
-      /opt/mssql-tools18/bin/sqlcmd -S sql -U sa -P "$$MSSQL_SA_PASSWORD" -C
-      -d Payments -i /sql/001_init_ledger_and_outbox.sql
+    command:
+      - |
+        set -euo pipefail
+        for i in $$(seq 1 30); do
+          if /opt/mssql-tools18/bin/sqlcmd -S sql,1433 -U sa -P "$$MSSQL_SA_PASSWORD" -C -l 5 -Q "SELECT 1" >/dev/null 2>&1; then
+            break
+          fi
+          sleep 2
+        done
+        /opt/mssql-tools18/bin/sqlcmd -S sql,1433 -U sa -P "$$MSSQL_SA_PASSWORD" -C -b -Q "IF DB_ID('Payments') IS NULL CREATE DATABASE Payments;"
+        /opt/mssql-tools18/bin/sqlcmd -S sql,1433 -U sa -P "$$MSSQL_SA_PASSWORD" -C -b -d Payments -i /sql/001_init_ledger_and_outbox.sql
     restart: "no"
     networks: [edge-net]
 
@@ -98,7 +106,7 @@ services:
       NGINX_HTTP_PORT: "80"
       NGINX_PRODUCTION_MODE: ${NGINX_PRODUCTION_MODE:-0}
     volumes:
-      - ./deploy/edge/nginx.http.conf:/etc/nginx/templates/nginx.http.conf.template:ro
+      - ./deploy/edge/nginx.http.conf:/etc/nginx/templates/default.conf.template:ro
       - frontend-dist:/usr/share/nginx/html:ro
     depends_on:
       frontend-assets:
