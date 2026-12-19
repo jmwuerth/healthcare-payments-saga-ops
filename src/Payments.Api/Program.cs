@@ -1,8 +1,10 @@
 using System.Globalization;
+using System.Net;
 using System.Security.Cryptography;
 using System.Threading.Channels;
 using System.Threading.RateLimiting;
 using Microsoft.AspNetCore.Http.Timeouts;
+using Microsoft.AspNetCore.HttpOverrides;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.RateLimiting;
 using Payments.Api.Clearinghouse;
@@ -18,6 +20,9 @@ using Payments.Api.Outbox;
 using Payments.Api.Tenancy;
 
 var builder = WebApplication.CreateBuilder(args);
+
+// Do not advertise Kestrel version details.
+builder.WebHost.ConfigureKestrel(options => options.AddServerHeader = false);
 
 // Bounded Channel provides backpressure when inbound payment bursts exceed DB write throughput
 var channel = Channel.CreateBounded<ClaimPaymentCommand>(new BoundedChannelOptions(10_000)
@@ -56,6 +61,36 @@ builder.Services.AddHostedService(sp => sp.GetRequiredService<SagaReconciliation
 
 // Makes the ActivitySources observable: trace ids become real W3C ids instead of echoed client values.
 builder.Services.AddHostedService<ActivityListenerHostedService>();
+
+// When running behind NGINX, honor forwarded client/proto headers so tenant partitioning,
+// rate limiting, and audit logs see the original client identity and scheme.
+// Trust is limited to the configured edge proxy network/address (do not trust arbitrary callers).
+builder.Services.Configure<ForwardedHeadersOptions>(options =>
+{
+    options.ForwardedHeaders = ForwardedHeaders.XForwardedFor | ForwardedHeaders.XForwardedProto;
+    options.ForwardLimit = 1;
+
+    options.KnownIPNetworks.Clear();
+    options.KnownProxies.Clear();
+
+    string? trustedProxyIp = builder.Configuration["Edge:TrustedProxyIp"];
+    if (IPAddress.TryParse(trustedProxyIp, out IPAddress? proxyIp))
+    {
+        options.KnownProxies.Add(proxyIp);
+    }
+
+    string? trustedProxyCidr = builder.Configuration["Edge:TrustedProxyCidr"];
+    if (!string.IsNullOrWhiteSpace(trustedProxyCidr))
+    {
+        var parts = trustedProxyCidr.Split('/', 2, StringSplitOptions.TrimEntries);
+        if (parts.Length == 2
+            && IPAddress.TryParse(parts[0], out IPAddress? networkIp)
+            && int.TryParse(parts[1], out int prefixLength))
+        {
+            options.KnownIPNetworks.Add(new System.Net.IPNetwork(networkIp, prefixLength));
+        }
+    }
+});
 
 // Development-only payer liquidity so a fresh clone can exercise the success path.
 builder.Services.AddHostedService<DemoDataSeeder>();
@@ -116,6 +151,9 @@ builder.Services.AddRequestTimeouts(options =>
 });
 
 var app = builder.Build();
+
+// Apply forwarded headers before tenant resolution/rate limiting so client IP/scheme are correct.
+app.UseForwardedHeaders();
 
 // Tenant resolution precedes admission control so the limiter can partition by tenant.
 app.UseMiddleware<TenantResolutionMiddleware>();

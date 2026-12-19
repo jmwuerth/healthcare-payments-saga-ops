@@ -1,0 +1,93 @@
+# Production edge template. Terminate TLS at this layer.
+# Requires: an upstream named payments_api and frontend static files mounted at /usr/share/nginx/html.
+# Local (non-TLS) compose demo uses deploy/edge/nginx.http.conf instead.
+
+limit_req_zone $binary_remote_addr zone=api_ip:10m rate=30r/s;
+limit_conn_zone $binary_remote_addr zone=api_conn:10m;
+
+upstream payments_api {
+    server payments-api:8080;
+    keepalive 32;
+}
+
+server {
+    listen 80;
+    server_name _;
+    return 301 https://$host$request_uri;
+}
+
+server {
+    listen 443 ssl http2;
+    server_name payments.example.com;
+
+    ssl_certificate     /etc/nginx/certs/tls.crt;
+    ssl_certificate_key /etc/nginx/certs/tls.key;
+    ssl_protocols TLSv1.2 TLSv1.3;
+    ssl_prefer_server_ciphers off;
+    ssl_session_timeout 1d;
+    ssl_session_cache shared:SSL:10m;
+    ssl_session_tickets off;
+
+    server_tokens off;
+    client_max_body_size 2m;          # bounds ingest-batch payload; tune per business limit
+    client_body_timeout 15s;
+    client_header_timeout 10s;
+    keepalive_timeout 30s;
+    send_timeout 15s;
+
+    # Security headers (authoritative; frontend meta CSP is fallback only)
+    add_header Strict-Transport-Security "max-age=31536000; includeSubDomains" always;
+    add_header X-Content-Type-Options "nosniff" always;
+    add_header X-Frame-Options "DENY" always;
+    add_header Referrer-Policy "no-referrer" always;
+    add_header Permissions-Policy "geolocation=(), microphone=(), camera=(), payment=()" always;
+    add_header Cross-Origin-Opener-Policy "same-origin" always;
+    add_header Content-Security-Policy "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self'; img-src 'self' data:; object-src 'none'; base-uri 'self'; frame-ancestors 'none'; form-action 'self'; upgrade-insecure-requests" always;
+
+    # Demo endpoints must not be exposed in production (API maps them only in Development).
+    location = /api/demo { return 404; }
+    location ^~ /api/demo/ { return 404; }
+
+    # Health endpoints (no tenant required by API middleware).
+    location = /health {
+        proxy_pass http://payments_api/health;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto https;
+        proxy_read_timeout 10s;
+    }
+    location = /health/ready {
+        proxy_pass http://payments_api/health/ready;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto https;
+        proxy_read_timeout 10s;
+    }
+
+    # API (tenant-scoped endpoints enforced by Payments.Api TenantResolutionMiddleware).
+    # X-Tenant-Id is forwarded unchanged; production auth should resolve tid from a validated JWT.
+    location /api/ {
+        limit_req zone=api_ip burst=60 nodelay;
+        limit_conn api_conn 20;
+        proxy_pass http://payments_api;
+        proxy_http_version 1.1;
+        proxy_set_header Connection "";
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto https;
+        proxy_set_header X-Tenant-Id $http_x_tenant_id;
+        proxy_set_header X-Request-Id $request_id;
+        proxy_read_timeout 20s;
+        proxy_send_timeout 20s;
+    }
+
+    # Angular SPA static assets.
+    root /usr/share/nginx/html;
+    index index.html;
+    location / {
+        try_files $uri $uri/ /index.html;
+    }
+}

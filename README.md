@@ -4,12 +4,13 @@
 
 ## TL;DR
 
-- **What it is:** A self-contained .NET 10 (C#) + Angular reference template for healthcare claim-payment settlement. It demonstrates safe payment workflows without requiring a database, message broker, or container runtime.
+- **What it is:** A .NET 10 (C#) + Angular reference implementation for healthcare claim-payment settlement with two explicit runtime modes: a **local in-memory dev mode** (no database, broker, or container runtime) and a **containerized demo** (chiseled `Payments.Api` behind an NGINX edge proxy, with a SQL Server container for the reference schema). SQL-backed persistence is a documented follow-up, not wired in this PR.
 - **Core patterns:** Saga orchestration with compensating refunds (instead of 2PC); tenant-scoped idempotency keyed by `(TenantId, ClaimId)` (client `ClaimId` rotated on successful **200 OK**, preserved on **409 Conflict** for safe retries; server correlates work via **Saga ID**, requests via **Trace ID**) with single-flight coalescing; and non-blocking NDJSON ingestion using `System.IO.Pipelines` into a bounded `Channel<T>` (backpressure/poison-frame quarantine). The Angular demo uses `exhaustMap` so rapid clicks send one in-flight `POST /api/claims/settle` (visible in DevTools Network), showing key rotation vs preserved-key retries.
 - **Safety & resilience:** Post-reservation compliance/ACH checks that compensate on failure; RFC 7807 `problem+json` outcomes (`400` missing/invalid tenant, `409` business/compensation, `503` transient circuit-open); tenant-partitioned token-bucket admission control with jittered `429 Retry-After`.
 - **Stuck-saga reconciliation:** A periodic background worker scans stale `Reserved` sagas round-robin across tenants, queries clearinghouse settlement status, and converges state only on confirmed outcomes (mark `Settled` on confirmed settlement; compensate on confirmed not-found/failed). Unknown/pending lookups are a conservative no-op fallback (never age-only compensation, never a second ACH settlement).
 - **Governance & supply chain:** Guardrails-as-code + CODEOWNERS-gated high-risk paths, locked restores (`packages.lock.json`), analyzers with warnings-as-errors, tests/coverage floor, and CI security gates (CodeQL, dependency review, CycloneDX SBOMs).
-- **Quick start:** `dotnet run --project src/Payments.Api` (`http://localhost:5065`), then `scripts/demo.sh`; optional UI: `cd frontend && npm install && npm start`.
+- **Quick start (zero dependencies):** `dotnet run --project src/Payments.Api` (`http://localhost:5065`), then `scripts/demo.sh`; optional UI: `cd frontend && npm install && npm start`.
+- **Quick start (container edge):** `docker compose -f docker-compose.demo.yml up --build -d`, then `BASE_URL=http://localhost:8088 scripts/demo.sh --no-start`. On macOS, NGINX and SQL Server run in Linux containers — no native installs.
 
 ### Glossary: `ClaimId` vs. `SagaId` vs. `TenantId`
 
@@ -40,7 +41,36 @@
 
 ### THE DEMO (Saga, Reconciliation, Tenancy)
 
-#### Quickest way (scripted)
+#### What a macOS engineer needs installed
+
+- **Local in-memory dev loop only:** .NET 10 SDK (`global.json` pins `10.0.100`, `rollForward: latestFeature`), plus `bash`, `curl`, and `python3` for `scripts/demo.sh`. Node.js 24 LTS is needed only for the Angular UI.
+- **Containerized demo:** a container runtime with `docker compose` — Docker Desktop, OrbStack, or Colima + Docker CLI, plus a demo-only `MSSQL_SA_PASSWORD` exported in your shell. **NGINX and SQL Server do NOT need to be installed natively on macOS**: `docker-compose.demo.yml` runs both as Linux containers alongside the chiseled `Payments.Api` container. Neither does `sqlcmd`/`mssql-tools` — schema initialization runs `sqlcmd` inside the SQL Server container.
+- **Apple Silicon (`arm64`) note:** `mcr.microsoft.com/mssql/server:2022-latest` is x86_64-oriented; use an emulator-capable runtime (Docker Desktop / OrbStack Rosetta 2 / Colima x86_64 profile), or override the image with `SQL_IMAGE=mcr.microsoft.com/azure-sql-edge:latest`. The compose file exposes the image via `${SQL_IMAGE}`; the `sqlcmd` initialization flow is the same either way.
+- **Not required on the MacBook for the container demo:** NGINX, SQL Server, `sqlcmd`, .NET SDK, Node.js. Those host installs are only for the optional inner-loop dev path.
+
+#### Quickest way (container edge: NGINX + API + SQL reference schema)
+
+```bash
+# from the repo root; choose a demo-only SQL Server-compatible value, never a real credential
+export MSSQL_SA_PASSWORD="<demo-only-strong-value>"
+
+docker compose -f docker-compose.demo.yml up --build -d
+
+# initialize the reference schema inside the SQL container (no Homebrew mssql-tools)
+docker compose -f docker-compose.demo.yml exec sql /opt/mssql-tools18/bin/sqlcmd \
+  -S localhost -U sa -P "$MSSQL_SA_PASSWORD" -C \
+  -Q "IF DB_ID('Payments') IS NULL CREATE DATABASE Payments;"
+docker compose -f docker-compose.demo.yml exec sql /opt/mssql-tools18/bin/sqlcmd \
+  -S localhost -U sa -P "$MSSQL_SA_PASSWORD" -C -d Payments \
+  -i /sql/001_init_ledger_and_outbox.sql
+
+# run the walkthrough through the edge (default http://localhost:8088)
+BASE_URL=http://localhost:8088 DEMO_ENDPOINTS_ENABLED=true scripts/demo.sh --no-start
+```
+
+The manual `sqlcmd` steps above are optional: `docker-compose.demo.yml` also includes a one-shot `sql-init` job that applies the same script automatically on first start. The SQL service is present for the reference schema and future persistence work; **this PR still runs the API with `InMemoryPaymentLedgerStore` and `InMemoryOutboxStore`** (Section 9.2 of the local audit is not implemented). To exercise the production edge profile, start with `NGINX_PRODUCTION_MODE=1` and run with `DEMO_ENDPOINTS_ENABLED=false`; NGINX then returns `404` for `/api/demo/*`.
+
+#### Quickest way (local in-memory dev loop, no containers)
 
 From the repo root (requires the .NET 10 SDK pinned by `global.json`):
 
@@ -48,15 +78,18 @@ From the repo root (requires the .NET 10 SDK pinned by `global.json`):
 scripts/demo.sh
 ```
 
+If `:8088` is not reachable, the script falls back to `http://localhost:5065` and starts `Payments.Api` in the background (`dotnet run --project src/Payments.Api --configuration Release`, log: `/tmp/payments-api-demo.log`).
+
 What it does (`scripts/demo.sh`):
-- If nothing is listening on `http://localhost:5065`, it starts `Payments.Api` in the background (`dotnet run --project src/Payments.Api --configuration Release`, log: `/tmp/payments-api-demo.log`).
-- Waits for tenant-agnostic `/health`, then seeds demo payer liquidity (`POST /api/demo/seed`) with the demo tenant header.
+- Targets `BASE_URL` (default `http://localhost:8088` for the NGINX container demo; local fallback `http://localhost:5065`). `START_MODE=auto|dotnet|none`; `--no-start` equals `none` for Docker Compose.
+- Waits for tenant-agnostic `/health`, then seeds demo payer liquidity (`POST /api/demo/seed`) when `DEMO_ENDPOINTS_ENABLED=true`; with `false` it exercises only public API routes and checks that the edge blocks demo endpoints.
 - Sends `X-Tenant-Id` on every tenant-scoped request (settle, ingest, balance, saga reads, demo/outbox). The default is the demo tenant GUID `11111111-1111-1111-1111-111111111111`.
 - Runs the scenarios and prints each result: happy-path settle (200), idempotent replay of the same `claimId` (200, balance unchanged), compensation for an NPI starting with `999` (409, funds restored), poison NDJSON frame quarantine (202 with queued/rejected counts), a 150-request burst (429s from rate limiting), status-driven reconciliation of a stuck reservation, and an outbox summary.
+- In edge mode it also checks that security headers are present and `/api/demo/*` returns `404` when `NGINX_PRODUCTION_MODE=1`.
 
 > **Note (demo NPI `999...`):** In this demo, an NPI starting with `999` (e.g., `9990000000`) is a deterministic test trigger in `SimulatedClearinghouseGateway` (`StartsWith("999")`), not a real-world NPI validation rule. It simulates an ACH/clearinghouse rejection after reservation so the saga compensates and returns `409` with funds restored. The compliance guardrail only requires a 10-digit numeric NPI; it does not perform Luhn or NPPES validation.
 
-You can override the target with `BASE_URL=...`, `PAYER_ID=...`, and `TENANT_ID=...` if needed. Two tenants may submit the same `claimId`; they are distinct idempotency keys. In production the tenant comes from the authenticated `tid` JWT claim; the header is the local/demo fallback.
+You can override the target with `BASE_URL=...`, `PAYER_ID=...`, and `TENANT_ID=...` if needed. Two tenants may submit the same `claimId`; they are distinct idempotency keys. In production the tenant must come from a validated `tid` JWT claim; the header is the local/demo fallback only.
 
 ## Manual / interactive option
 
@@ -68,7 +101,7 @@ dotnet run --project src/Payments.Api
 
 ```bash
 # Terminal 2: run the scripted walkthrough against the running API
-scripts/demo.sh
+BASE_URL=http://localhost:5065 START_MODE=dotnet scripts/demo.sh --no-start
 
 # Or call a tenant-scoped endpoint manually
 curl -H 'X-Tenant-Id: 11111111-1111-1111-1111-111111111111' \
@@ -77,11 +110,12 @@ curl -H 'X-Tenant-Id: 11111111-1111-1111-1111-111111111111' \
 
 ## Optional Angular UI
 
-With the API running on `:5065`:
+- **Container stack:** open `http://localhost:8088`; NGINX serves the compiled SPA.
+- **Local dev (API on `:5065`):**
 
 ```bash
 cd frontend
-npm install
+npm ci
 npm start
 ```
 
@@ -90,7 +124,7 @@ This proxies `/api` to `http://localhost:5065` (see `frontend/proxy.conf.json`).
 #### Output from running `scripts/demo.sh`
 
 ```text
-Starting Payments.Api on http://localhost:5065 ...
+Using the Payments.Api already listening on http://localhost:8088
 
 == 0. Seed payer liquidity ==============================================
 available balance: {"tenantId":"11111111-1111-1111-1111-111111111111","payerId":"11111111-1111-1111-1111-111111111111","availableBalance":5000000}
@@ -133,8 +167,16 @@ tenant A balance after Tenant B settle: {"tenantId":"11111111-1111-1111-1111-111
 cross-tenant saga read (Tenant B reads Tenant A saga): HTTP 404
 missing X-Tenant-Id header: HTTP 400  {"type":"https://httpstatuses.io/400","title":"Tenant required","status":400,"detail":"Provide a valid GUID tenant identifier via 'X-Tenant-Id' header or authenticated 'tid' claim.","traceId":"0HNQTDSN9U1HR:00000001"}
 
+== Edge checks: security headers and demo-route blocking ===================
+  X-Content-Type-Options: present
+  X-Frame-Options: present
+  Referrer-Policy: present
+  Content-Security-Policy: present
+
 Done.
 ```
+
+> With `NGINX_PRODUCTION_MODE=1` and `DEMO_ENDPOINTS_ENABLED=false`, steps 0, 6 and 7 are skipped and the edge check reports `/api/demo/seed: HTTP 404`. Output values (IDs, trace IDs, balances, counts) vary per run; the important signals are HTTP codes, state transitions, unchanged/restored balances, tenant isolation, and edge-blocking of `/api/demo/*`.
 
 #### Explanation of the output from the demo
 
@@ -165,7 +207,12 @@ Responses include additive `tenantId` fields on saga records, balance projection
 
 ## DESCRIPTION OF REPOSITORY
 
-A financial-engineering reference implementation and GitHub Repository Template built with **.NET 10 (C#)**, **T-SQL**, and **Angular**. It is deliberately self-contained: the runnable demo needs no database, broker, or container runtime.
+A financial-engineering reference implementation and GitHub Repository Template built with **.NET 10 (C#)**, **T-SQL**, and **Angular**.
+
+**Runtime boundary (explicit):**
+- **Development / local demo mode:** `InMemoryPaymentLedgerStore`, `InMemoryOutboxStore`, and `SimulatedClearinghouseGateway` keep the inner loop self-contained; `/api/demo/*` is mapped only in Development.
+- **Containerized demo mode:** the same API runs in a chiseled .NET 10 container behind an NGINX edge proxy that enforces security headers, body/timeouts, tenant-header forwarding, and `404` for `/api/demo/*` in production profile. A SQL Server container applies the reference schema but is **not** the runtime store in this PR.
+- **Production mode (roadmap):** SQL Server/Azure SQL persistence via `usp_ReserveClaimFundsWithOutbox` and `UPDLOCK, READPAST, ROWLOCK` leasing, validated JWT/OIDC auth with `tid` tenancy, a real clearinghouse with mTLS, distributed rate limiting, and OTLP observability. See [`docs/ROADMAP.md`](docs/ROADMAP.md) and [`docs/ARCHITECTURE.md#4-template-scope-vs-production-hardening-roadmap`](docs/ARCHITECTURE.md#4-template-scope-vs-production-hardening-roadmap).
 
 This repository demonstrates two core pillars required for high-throughput financial and healthcare payment systems:
 1. **Resilient Distributed Transactions & Low-Latency I/O:** Replacing brittle Two-Phase Commit (2PC) distributed locks with **Saga Orchestration + Transactional Outbox**, paired with span-first `System.IO.Pipelines` → `System.Threading.Channels` ingestion.
@@ -206,6 +253,24 @@ Tenants are **dynamic runtime entities** rather than hardcoded folders—any val
   - **Idempotency & single-flight locks:** Keyed by `(TenantId, ClaimId)` so two tenants submitting the same `ClaimId` are processed independently.
   - **Sagas & Outbox events:** Tagged with `TenantId`, ensuring cross-tenant reads (`GetSagaStatus`, `GetPayerBalance`) return `404 Not Found`.
 
+### Containerized Demo Topology (edge boundary)
+
+```text
+Browser / scripts/demo.sh
+   |
+   | http://localhost:8088 (HTTPS in production: CA cert, HSTS, CSP, body/timeouts, rate limits)
+   v
+NGINX edge (deploy/edge/nginx.conf.template; nginx.http.conf locally)
+   |  /api/* -> payments-api:8080, forwards X-Forwarded-For/Proto + X-Tenant-Id
+   |  /api/demo/* -> 404 in production profile
+   v
+Payments.Api (chiseled .NET 10, non-root $APP_UID, ASPNETCORE_URLS=http://+:8080)
+   |  ForwardedHeadersOptions trusts only Edge:TrustedProxyCidr, applied before tenant resolution
+   |  InMemoryPaymentLedgerStore / InMemoryOutboxStore (SQL wiring is the next roadmap step)
+   v
+sql container (reference schema only: sql/001_init_ledger_and_outbox.sql)
+```
+
 ### Adding a New Vertical Slice
 
 Use the existing slices as the pattern (e.g., `Features/GetPayerBalance/GetPayerBalanceEndpoints.cs` and `Features/SettleClaim/SettleClaimEndpoints.cs`).
@@ -239,10 +304,24 @@ Use the existing slices as the pattern (e.g., `Features/GetPayerBalance/GetPayer
 ## Repository Structure
 
 ```text
+├── .config/
+│   └── dotnet-tools.json           # Pinned CycloneDX local tool (dotnet tool restore, no global install)
+├── .dockerignore                   # Keeps secrets, build outputs and local transcripts out of the build context
 ├── .github/
 │   ├── CODEOWNERS                  # Dual-control approval rules for SQL, settlement guardrail & CI/CD
 │   └── workflows/
-│       └── ci-cd.yml               # Blocks PRs/merges unless .NET, xUnit & Angular AOT gates pass
+│       ├── ci-cd.yml               # .NET, xUnit, coverage & Angular AOT gates
+│       ├── codeql.yml              # SHA-pinned CodeQL analysis with least-privilege permissions
+│       ├── dependency-review.yml   # SHA-pinned dependency review on PRs
+│       ├── sbom.yml                # Locked restore + pinned CycloneDX SBOMs
+│       ├── security-scan.yml       # Trivy filesystem/config/image findings -> SARIF
+│       └── secret-scan.yml         # Gitleaks on push/PR/schedule
+├── .trivyignore.yaml               # Scoped, justified Trivy exceptions (DS-0026 HEALTHCHECK on the Dockerfile)
+├── Dockerfile                      # Angular build + locked .NET publish + chiseled non-root runtime
+├── deploy/edge/
+│   ├── nginx.conf.template         # Production TLS edge: headers, /api/demo/* -> 404, SPA fallback
+│   └── nginx.http.conf             # Local non-TLS compose edge (envsubst-driven demo toggle)
+├── docker-compose.demo.yml         # SQL container + Payments.Api container + NGINX edge (macOS friendly)
 ├── docs/
 │   ├── ARCHITECTURE.md             # Deep dive: 2PC vs. Saga/Outbox, tenant isolation & Pipelines backpressure
 │   ├── images/saga-idempotency-demo.png # Split-screen UI + DevTools Network proof of idempotency.
@@ -398,7 +477,7 @@ flowchart TD
 * **Status-Driven Reconciliation (`Features/ReconcileStuckSagas/`, `Features/SettleClaim/`):** A periodic worker scans stale `Reserved` sagas round-robin across tenants and queries clearinghouse settlement status. Confirmed `Settled` converges the saga to settled locally (no second ACH call) and emits the outbox event; confirmed `Failed/NotFound` compensates and emits the outbox event; `Pending/Unknown` or lookup errors are a conservative no-op (never age-only compensation). Development demo endpoints (`/api/demo/simulate-stuck-reservation`, `/api/demo/reconciliation/run`) make the flow deterministic.
 * **Frontend Idempotency (`claim-settlement.component.ts`):** Uses RxJS `exhaustMap` and Angular Signals to drop duplicate clicks while a Saga is in flight, rotating a client-side UUID `claimId` upon settlement.
 * **Anti-Thundering-Herd Resilience (`Program.cs`, `Shared/Tenancy/`, `Shared/Clearinghouse/`, `Features/SettleClaim/`):** A `PaymentIngressPolicy` token bucket partitioned by `TenantId` (`QueueLimit = 0`) sheds overload with `429 Too Many Requests`, a `problem+json` body and a cryptographically jittered `Retry-After` (1–5 s); the ACH client is wrapped in `AchClearinghouseGuard` (decorrelated-jitter exponential retries, `FailureRatio = 0.5` circuit breaker, 2 s per-attempt timeout); and concurrent retries for one `(TenantId, ClaimId)` are coalesced single-flight, so 50 duplicate posts produce exactly one clearinghouse call.
-* **Supply-Chain & Blast-Radius Gates (`Directory.Build.props`, `Directory.Packages.props`, `sql/001_init_ledger_and_outbox.sql`, `frontend/src/index.html`):** Central package management with committed `packages.lock.json` files and `--locked-mode` restores; `latest-recommended` analyzers plus pinned private `SecurityCodeScan` / `SonarAnalyzer` with warnings-as-errors; least-privilege SQL RBAC (`GRANT EXECUTE` only, `DENY` direct table access); and a strict CSP meta tag that blocks third-party scripts and unauthorized data exfiltration.
+* **Supply-Chain & Blast-Radius Gates (`Directory.Build.props`, `Directory.Packages.props`, `sql/001_init_ledger_and_outbox.sql`, `frontend/src/index.html`, `.github/workflows/security-scan.yml`, `.trivyignore.yaml`):** Central package management with committed `packages.lock.json` files and `--locked-mode` restores; `latest-recommended` analyzers plus pinned private `SecurityCodeScan` / `SonarAnalyzer` with warnings-as-errors; SHA-pinned Trivy filesystem/config scanning that fails only on `CRITICAL,HIGH`; least-privilege SQL RBAC (`GRANT EXECUTE` only, `DENY` direct table access); and a strict CSP meta tag that blocks third-party scripts and unauthorized data exfiltration. The only Trivy exception is `DS-0026` (`LOW`, Dockerfile `HEALTHCHECK`), documented in `.trivyignore.yaml`: the chiseled runtime image intentionally has no shell/`curl`/`wget`, and container health is checked externally by Compose/orchestrator probes.
 
 > **Reference Template Boundary:** `Payments.Api` is framework-first rather than dependency-free: the single runtime NuGet dependency is `Microsoft.Extensions.Http.Resilience` (ACH egress), while the ledger, outbox and clearinghouse simulator remain in-process so the runnable API needs no database or external service. Reference T-SQL DDL (`sql/001_init_ledger_and_outbox.sql`) is provided for production wiring. See [Section 4 of `docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md#4-template-scope-vs-production-hardening-roadmap) and [`docs/ROADMAP.md`](docs/ROADMAP.md) for the remaining hardening roadmap (SQL-backed outbox relay with `UPDLOCK/READPAST` leasing, durable poison-frame store, and `Testcontainers.MsSql` / OpenTelemetry OTLP integration).
 
@@ -459,10 +538,12 @@ Even if an upstream dependency or third-party script is compromised, `frontend/s
 
 ## Quick Start & Quality Gates
 
-### Prerequisites
-* [.NET 10 SDK](https://microsoft.com)
-- **Node.js** `^20.19.0`, `^22.12.0`, or `>=24.0.0` (Angular 20 workspace; verified locally on Node 22.12.0)
-* GitHub CLI (`gh`) and [OpenCode](https://opencode.ai) (optional, for AI-assisted feature scaffolding)
+### Prerequisites — macOS development computer
+
+- **Local dev (in-memory):** [.NET 10 SDK](https://dotnet.microsoft.com) (`global.json` pins `10.0.100`, `rollForward: latestFeature`), `bash`, `curl`, and `python3` for `scripts/demo.sh`; `uuidgen` is used when present (python3 is the macOS UUID fallback).
+- **Angular UI:** Node.js `^20.19.0`, `^22.12.0`, or `>=24.0.0` (Angular 20 workspace; CI uses 24 LTS). Node is not needed for the containerized demo.
+- **Container demo:** Docker Desktop, OrbStack, or Colima + Docker CLI with `docker compose`. **NGINX and SQL Server are not installed natively on macOS** — they run as Linux containers via `docker-compose.demo.yml`, and `sqlcmd` runs inside the SQL container. On Apple Silicon, enable x86_64 emulation for `mcr.microsoft.com/mssql/server:2022-latest` or set `SQL_IMAGE=mcr.microsoft.com/azure-sql-edge:latest`.
+- **Optional:** GitHub CLI (`gh`) for PRs and [OpenCode](https://opencode.ai) for AI-assisted scaffolding.
 
 ### Build & Run Quality Gates Locally
 ```bash
@@ -472,20 +553,30 @@ dotnet restore HealthcarePayments.sln --locked-mode
 # 2. Compile with analyzers + warnings treated as errors
 dotnet build HealthcarePayments.sln --configuration Release --no-restore -warnaserror
 
-# 3. Run concurrency, Saga compensation, Pipeline, resilience and coalescing tests
+# 3. Verify formatting (CI gate)
+dotnet format HealthcarePayments.sln --verify-no-changes --no-restore
+
+# 4. Run concurrency, Saga compensation, Pipeline, resilience and coalescing tests
 dotnet test HealthcarePayments.sln --configuration Release --no-build --verbosity normal
 
-# 4. Run the Minimal API locally (Development seeds payer liquidity)
+# 5. Run the Minimal API locally (Development seeds payer liquidity)
 dotnet run --project src/Payments.Api/Payments.Api.csproj
 
-# 5. Or run the scripted end-to-end demo: 200, 409, replay, poison frame, 429 burst (all tenant-scoped)
+# 6. Or run the scripted end-to-end demo (in-memory API or container edge)
 scripts/demo.sh
 ```
 
-`scripts/demo.sh` starts the API if it is not already running, waits on the tenant-agnostic `/health`,
-seeds the demo tenant's ledger, and prints the outcome of each scenario. Read-model endpoints
-(`GET /api/payers/{id}/balance` and `GET /api/sagas/{id}`) require tenant context; `POST /api/demo/seed`
-and `GET /api/demo/outbox` are Development-only and return only the resolved tenant's data.
+`scripts/demo.sh` starts the in-memory API if neither `:8088` (edge) nor `:5065` is reachable, waits on the tenant-agnostic `/health`, seeds the demo tenant's ledger when `DEMO_ENDPOINTS_ENABLED=true`, and prints the outcome of each scenario. Read-model endpoints (`GET /api/payers/{id}/balance` and `GET /api/sagas/{id}`) require tenant context; `POST /api/demo/seed` and `GET /api/demo/outbox` are Development-only and return only the resolved tenant's data.
+
+### Production Environment Requirements (not yet wired in this repository)
+
+The containerized demo hardens the *delivery* boundary but still runs the in-memory stores and the simulated clearinghouse. Before live regulated traffic, provision/configure:
+
+- **Persistence (Section 9.2 follow-up):** licensed, multi-AZ Azure SQL / SQL Server Always On with TDE, PITR, RLS (`Security.TenantFilter` in `sql/001_init_ledger_and_outbox.sql`), and an app login mapped to `HealthcarePaymentsApp` (`GRANT EXECUTE` only, `DENY` direct table access). Run `Payments.Api` with SQL-backed `IPaymentLedgerStore` / `IOutboxStore` so no process-local state is authoritative.
+- **Identity:** OIDC/JWT bearer validation (`Microsoft.AspNetCore.Authentication.JwtBearer`) before `TenantResolutionMiddleware`; tenant strictly from signed `tid` claim; per-endpoint RBAC/scopes. NGINX forwards `X-Tenant-Id` only for the local demo.
+- **ACH & secrets:** real NACHA/clearinghouse endpoint via `Clearinghouse:BaseUrl` with mTLS; no `SimulatedClearinghouseGateway` fallback and no `999*` NPI trigger in production. Connection strings/certs/API keys from Azure Key Vault or AWS Secrets Manager via managed identity/OIDC, not env files.
+- **Edge & quotas:** CA-issued TLS at ingress, HSTS/CSP at the HTTP layer, `ForwardedHeadersOptions.KnownNetworks`/`KnownProxies` limited to internal ingress CIDRs, and a distributed Redis/API-Gateway rate-limit policy so multi-replica deployments share tenant quotas.
+- **Broker & telemetry:** durable outbox sink (Service Bus/Kafka/RabbitMQ) with fenced leasing and idempotent consumers; OTLP collector for `ActivitySource` traces and `[LoggerMessage]` logs; SLO alerts for stuck sagas, relay lag, circuit state, and 429 bursts; BAA-covered infrastructure and DR/chaos drills.
 
 ---
 
