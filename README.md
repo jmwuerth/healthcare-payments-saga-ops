@@ -168,6 +168,36 @@ Tenants are **dynamic runtime entities** rather than hardcoded folders—any val
   - **Idempotency & single-flight locks:** Keyed by `(TenantId, ClaimId)` so two tenants submitting the same `ClaimId` are processed independently.
   - **Sagas & Outbox events:** Tagged with `TenantId`, ensuring cross-tenant reads (`GetSagaStatus`, `GetPayerBalance`) return `404 Not Found`.
 
+### Adding a New Vertical Slice
+
+Use the existing slices as the pattern (e.g., `Features/GetPayerBalance/GetPayerBalanceEndpoints.cs` and `Features/SettleClaim/SettleClaimEndpoints.cs`).
+
+1. **Create the feature folder**
+   - Add `src/Payments.Api/Features/<FeatureName>/` (namespace `Payments.Api.Features.<FeatureName>`).
+   - Keep the slice self-contained: request/response records/DTOs, handler/service (`<FeatureName>Handler` / worker as needed), and a Minimal API mapper (static `*Endpoints` class with `Map<FeatureName>Endpoints(this IEndpointRouteBuilder endpoints)` or `Map<FeatureName>(...)` following the existing convention).
+   - For request bodies, never trust tenant input from JSON; bind the tenant from request context.
+
+2. **Enforce composite tenant isolation**
+   - Inject `ITenantContextAccessor` (`Payments.Api.Tenancy`) and read `tenantAccessor.Current`; if it is `null`, return a tenant-missing `400` (match existing endpoints).
+   - Key every read/write by a composite tenant key (`TenantId` + entity id) — e.g., ledger balance `(TenantId, PayerId)`, saga/idempotency `(TenantId, ClaimId)` / `(TenantId, SagaId)`. Never query or mutate across tenants.
+   - If a record exists for another tenant, return `404 Not Found` (do not leak existence). Include `tenantId` on tenant-scoped responses where the existing API does.
+
+3. **Reuse `Shared/*` modules**
+   - Use `Shared/Ledger` (`IPaymentLedgerStore` / `InMemoryPaymentLedgerStore`) for balances/reservations/compensation, `Shared/Outbox` (`IOutboxStore`) for domain events written in the same business transaction, `Shared/Clearinghouse` (`IClearinghouseGateway`) for ACH calls, and `Shared/Observability` for tracing.
+   - For any new logging, use `[LoggerMessage]` source-generated partial methods (no `ILogger.Log*` interpolation) so CA1848/CA1873 and `-warnaserror` pass.
+
+4. **Register & map in `Program.cs`**
+   - Register services/workers in `Program.cs` (`builder.Services.AddSingleton...` / `AddHostedService...`) following existing lifetimes.
+   - Map endpoints in `Program.cs`: add the feature's `Map<FeatureName>...` extension call. Place claim-ingress routes on the existing rate-limited group (`var claims = app.MapGroup("/api/claims").RequireRateLimiting("PaymentIngressPolicy");`); place other tenant-scoped read/command routes on `app` (tenant middleware already runs before routing/rate limiting). Development-only endpoints go inside the `if (app.Environment.IsDevelopment())` block.
+   - Update `.github/CODEOWNERS` if the new slice is a high-blast-radius/guardrail path that needs explicit ownership.
+
+5. **Mirror tests & verify gates**
+   - Add tests under `tests/Payments.Tests/Features/<FeatureName>/` (and `Shared/...` / `Infrastructure/` when appropriate). Cover the happy path plus cross-tenant isolation (same entity id in two tenants must not collide; other-tenant reads return `404`/empty scope).
+   - Run the quality gates before opening a PR:
+     - `dotnet build HealthcarePayments.sln --configuration Release -warnaserror`
+     - `dotnet format HealthcarePayments.sln --verify-no-changes --no-restore`
+     - `dotnet test HealthcarePayments.sln --configuration Release --no-build`
+
 ## Repository Structure
 
 ```text
