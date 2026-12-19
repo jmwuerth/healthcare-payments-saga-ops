@@ -1,0 +1,19 @@
+# Trivy misconfiguration exception (LOW severity, rule DS-0026).
+#
+# Target: Dockerfile, runtime stage only.
+#
+# DS-0026 asks for a HEALTHCHECK instruction in the image. The runtime stage uses
+# mcr.microsoft.com/dotnet/aspnet:10.0-noble-chiseled, a distroless/chiseled image with no
+# shell, curl or wget by design. Adding those tools solely for an in-image HEALTHCHECK would
+# enlarge the attack surface and defeat the minimal runtime image choice.
+#
+# Container health is checked externally instead:
+#   - docker-compose.demo.yml configures healthchecks for the SQL dependency.
+#   - orchestrators should probe the API's /health and /health/ready endpoints directly.
+misconfigurations:
+  - id: DS-0026
+    paths:
+      - Dockerfile
+    statement: >-
+      Chiseled runtime image intentionally has no shell, curl or wget; health checks are
+      configured externally in docker-compose.demo.yml / orchestrator probes.

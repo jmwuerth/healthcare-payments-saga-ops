@@ -29,6 +29,11 @@ jobs:
           persist-credentials: false
       - name: Scan repository (filesystem, dependencies, Dockerfile, NGINX configs)
         uses: aquasecurity/trivy-action@b6643a29fecd7f34b3597bc6acb0a98b03d33ff8 # v0.33.1
+        env:
+          # The pinned action's `trivyignores` input concatenates ignore files into an
+          # extensionless file, which Trivy parses as plain text. Point Trivy at the YAML
+          # file directly so path-scoped misconfiguration exceptions still apply.
+          TRIVY_IGNOREFILE: .trivyignore.yaml
         with:
           # The pinned action defaults to v0.65.0, whose release assets are no longer published;
           # pin a published Trivy release explicitly so setup-trivy can install it.
@@ -37,7 +42,11 @@ jobs:
           scan-ref: .
           format: sarif
           output: trivy-fs.sarif
-          severity: HIGH,CRITICAL
+          # Confirmed input name in the pinned action.yaml: `severity` -> TRIVY_SEVERITY.
+          severity: 'CRITICAL,HIGH'
+          # The pinned entrypoint unsets TRIVY_SEVERITY for SARIF unless this is true,
+          # so without it the LOW Dockerfile misconfiguration would still fail exit-code.
+          limit-severities-for-sarif: 'true'
           ignore-unfixed: false
           scanners: vuln,secret,misconfig
           exit-code: '1'
