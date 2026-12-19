@@ -6,7 +6,8 @@
 - `README.md` and `docs/` are kept aligned with the code; if you change behaviour, update them in the same commit. Remaining known gaps:
   - No `SequenceReader`/hybrid frame reader; framing is a plain `ReadOnlySequence.PositionOf('\n')` (documented as roadmap).
   - Not zero-allocation: `Utf8JsonReader.GetString()` allocates once per frame for `providerNpi` (GUIDs and decimals do not allocate strings).
-  - The SQL outbox relay is reference-only; the runtime uses `InMemoryOutboxStore` + `OutboxRelayWorker`.
+  - The SQL outbox relay is reference-only; the runtime uses `InMemoryOutboxStore` + `OutboxRelayWorker`. The SQL script is tenant-composite with optional RLS but is never executed.
+  - Tenant identity is required on every non-health endpoint (`tid` JWT claim first, `X-Tenant-Id` header fallback). Missing/invalid tenant returns `400` RFC 7807. Balances are keyed by `(TenantId, PayerId)`; idempotency/single-flight by `(TenantId, ClaimId)`; outbox carries `TenantId` in envelope and payload.
 
 ## Commands
 
@@ -16,12 +17,12 @@
 dotnet restore HealthcarePayments.sln --locked-mode                        # CI parity; fails on stale lockfiles
 dotnet build   HealthcarePayments.sln --configuration Release --no-restore -warnaserror
 dotnet format  HealthcarePayments.sln --verify-no-changes --no-restore     # CI gate
-dotnet test    HealthcarePayments.sln --configuration Release --no-build   # 25 tests
+dotnet test    HealthcarePayments.sln --configuration Release --no-build   # 35 tests
 dotnet test    HealthcarePayments.sln --configuration Release --no-build \
   --collect:"XPlat Code Coverage" --settings coverlet.runsettings \
   --results-directory TestResults                                          # CI coverage gate
 dotnet test    tests/Payments.Tests/Payments.Tests.csproj \
-  --filter FullyQualifiedName~PaymentSagaAndPipeline                       # 6 saga/pipeline tests
+  --filter FullyQualifiedName~SettleClaim                                  # settlement tests
 dotnet test    tests/Payments.Tests/Payments.Tests.csproj \
   --filter FullyQualifiedName~ResilienceAndThunderingHerd                  # 3 resilience tests
 dotnet run --project src/Payments.Api                                      # http://localhost:5065
@@ -32,7 +33,7 @@ scripts/demo.sh                                                            # 200
 - Coverage uses `coverlet.runsettings`, which excludes `[GeneratedCode]` methods so the `[LoggerMessage]` partials do not dilute the 80% line-coverage floor (~95.7% measured).
 - Adding, removing, or upgrading a package requires `dotnet restore` to regenerate both lockfiles, or `--locked-mode` fails the build.
 - Only `src/Payments.Api` and `tests/Payments.Tests` are in the solution; a new project is invisible to CI until added to `HealthcarePayments.sln`.
-- Filter by class name (`PaymentSagaAndPipeline`); `~ClaimPaymentSaga` matches nothing.
+- Tests are mirrored under `tests/Payments.Tests/Features/`, `Infrastructure/` and `Shared/`; filter by class name (`SettleClaim`, `IngestClaimBatch`, `ReconcileStuckSagas`, `ResilienceAndThunderingHerd`, `TenantIsolation`).
 
 ## Package constraint (verified)
 
@@ -42,26 +43,26 @@ Do not add `Microsoft.AspNetCore.OpenApi` **11.x**: its Roslyn 5.11 generator fa
 
 ## Runtime wiring
 
-- Endpoints that exist: `POST /api/claims/settle`, `POST /api/claims/ingest-batch`, `GET /health`, `GET /health/ready`, `GET /api/payers/{payerId}/balance`, `GET /api/sagas/{sagaId}`. Development only: `POST /api/demo/seed`, `GET /api/demo/outbox`. `/weatherforecast` is gone — `src/Payments.Api/Payments.Api.http` is a stale scratch file.
+- Endpoints that exist: `POST /api/claims/settle`, `POST /api/claims/ingest-batch`, `GET /health`, `GET /health/ready`, `GET /api/payers/{payerId}/balance`, `GET /api/sagas/{sagaId}`. All except health require tenant context. Development only: `POST /api/demo/seed`, `GET /api/demo/outbox`, `POST /api/demo/simulate-stuck-reservation`, `POST /api/demo/reconciliation/run`. `/weatherforecast` is gone — `src/Payments.Api/Payments.Api.http` is a stale scratch file.
 - `DemoDataSeeder` seeds two payers with `$5,000,000` when `ASPNETCORE_ENVIRONMENT=Development` and `Demo:SeedLedger` is not `false`; `scripts/demo.sh` relies on this. In Production the ledger starts empty and every claim returns **409 "Insufficient payer liquidity"**.
-- `409`/`503` bodies are RFC 7807 `application/problem+json`: top-level `state`, `failureReason`, `isTransient`, `sagaId`, `claimId`, `amount`, `traceId`, plus the full record under `saga`. `state` is the numeric enum (`1` Reserved, `2` Settled, `3` Compensated).
-- Both claim endpoints sit behind the `PaymentIngressPolicy` token bucket (100 burst / 50 per second, `QueueLimit = 0`), partitioned by remote IP, so an overload returns **429** with a `problem+json` body and a randomized `Retry-After: 1..5`.
+- `400`/`409`/`503` bodies are RFC 7807 `application/problem+json`: top-level `state`, `failureReason`, `isTransient`, `sagaId`, `claimId`, `amount`, `tenantId`, `traceId`, plus the full record under `saga`. `state` is the numeric enum (`1` Reserved, `2` Settled, `3` Compensated).
+- Both claim endpoints sit behind the `PaymentIngressPolicy` token bucket (100 burst / 50 per second, `QueueLimit = 0`), partitioned by `TenantId` (IP fallback only before tenant resolution), so one tenant's burst cannot exhaust another tenant's quota; overload returns **429** with a `problem+json` body and a randomized `Retry-After: 1..5`.
 - A tripped ACH circuit breaker returns **503** with `isTransient: true`; funds are already compensated when that response is produced.
-- `SimulatedClearinghouseGateway` (in `Hosting/`) rejects any NPI starting with `999` — the fastest way to force a compensation path. `HttpClearinghouseGateway` delegates to it whenever `Clearinghouse:BaseUrl` is unset, so local runs never touch the network.
-- `ingest-batch` returns `202` with `{ queued, rejected }`; malformed frames are quarantined rather than failing the batch, and the `ClaimSagaConsumerWorker` settles queued frames asynchronously afterward.
+- `SimulatedClearinghouseGateway` (in `Shared/Clearinghouse/`) rejects any NPI starting with `999` — the fastest way to force a compensation path. `HttpClearinghouseGateway` delegates to it whenever `Clearinghouse:BaseUrl` is unset, so local runs never touch the network.
+- `ingest-batch` returns `202` with `{ queued, rejected }`; malformed frames are quarantined rather than failing the batch, and the `ClaimBatchConsumerWorker` settles queued frames asynchronously afterward.
 - `sql/001_init_ledger_and_outbox.sql` (SQL Server: `dbo`, `GO`, `THROW`) is never executed, migrated, or referenced. The in-memory ledger and outbox are the only stores.
-- The saga writes `ClaimFundsReserved.v1`, `ClaimSettled.v1` and `ClaimCompensated.v1` to `InMemoryOutboxStore`; `OutboxRelayWorker` claims them under a 30-second lease and completes with a fencing token (5-attempt dead-letter cap).
+- The saga writes `ClaimFundsReserved.v1`, `ClaimSettled.v1` and `ClaimCompensated.v1` (with `tenantId` in each payload) to `InMemoryOutboxStore`; `OutboxRelayWorker` claims them under a 30-second lease and completes with a fencing token (5-attempt dead-letter cap).
 - `frontend/` is a real Angular 20 workspace. From `frontend/`: `npm install`, then `npm start` (real API on `:5065` via `proxy.conf.json`) or `npm run start:mock` / `start:mock:409` (offline mock on `:3000` via `proxy.mock.conf.json`). Verify AOT with `npx ng build`. `src/index.html` carries a strict CSP meta tag: `script-src 'self'` blocks inline scripts, so `ng serve` live-reload (Vite websocket) is blocked while `npx ng build` is unaffected. `frame-ancestors` is inert in a meta tag and only works as an HTTP header.
 
 ## Invariants to preserve
 
-- Idempotency is keyed on `ClaimId`: `TryReserveFundsAsync` returns the existing `SagaId` on replay (the SQL proc uses the same gate). A `Settled` replay short-circuits inside `ExecuteAsync` and returns the cached `SagaExecutionRecord` — no second guardrail run and no second ACH settlement (asserted by `SettledReplay_ShouldReturnExistingRecordWithoutSecondClearinghouseCall`).
-- Single-flight coalescing (`_inFlight`, `ConcurrentDictionary<Guid, Lazy<Task<SagaExecutionRecord>>>`) collapses concurrent duplicates for one `ClaimId` into a single execution. Eviction happens only after the shared task completes and only for that exact entry; a cancelled leader's token propagates to every waiter. Keep the ledger's `Reserved` rejection even though HTTP-level duplicates now rarely reach it.
+- Idempotency is keyed on `(TenantId, ClaimId)`: `TryReserveFundsAsync` returns the existing `SagaId` on replay (the SQL proc uses the same gate). A `Settled` replay short-circuits inside `ExecuteAsync` and returns the cached `SagaExecutionRecord` — no second guardrail run and no second ACH settlement (asserted by `SettledReplay_ShouldReturnExistingRecordWithoutSecondClearinghouseCall`).
+- Single-flight coalescing (`_inFlight`, `ConcurrentDictionary<ClaimTenantKey, Lazy<Task<SagaExecutionRecord>>>`) collapses concurrent duplicates for one `(TenantId, ClaimId)` into a single execution; different tenants never coalesce. Eviction happens only after the shared task completes and only for that exact entry; a cancelled leader's token propagates to every waiter. Keep the ledger's `Reserved` rejection even though HTTP-level duplicates now rarely reach it.
 - `CompensateReservationAsync` only restores funds while state is `Reserved`; every post-reservation failure path (guardrail, clearinghouse `false`, or `BrokenCircuitException`) must call it. Circuit-open outcomes set `IsTransient: true`, which is what maps to **503** instead of **409**.
 - ACH settlement is intentionally **synchronous and compensated**, not queued for eventual acceptance. The outbox decouples event publication only. Do not move `SettleAchAsync` behind a consumer without also replacing the liquidity-protection model and its timeout/reaper guarantees.
-- Reconciliation is **status-driven** (`SagaReconciliationWorker`): age is only an eligibility guard for stale `Reserved` sagas. Confirmed `Settled` => mark settled locally (no second `SettleAchAsync`) and emit outbox event; confirmed `Failed/NotFound` => compensate and emit outbox event; `Pending/Unknown`/lookup error => conservative no-op. Never compensate by age alone.
+- Reconciliation is **status-driven** (`SagaReconciliationWorker`): stale candidates are round-robined across tenants so one tenant's backlog cannot starve others; age is only an eligibility guard for stale `Reserved` sagas. Confirmed `Settled` => mark settled locally (no second `SettleAchAsync`) and emit outbox event; confirmed `Failed/NotFound` => compensate and emit outbox event; `Pending/Unknown`/lookup error => conservative no-op. Never compensate by age alone.
 - Guardrails run **after** reservation, so violations must compensate rather than reject early. Keep that ordering unless you also rework `ExecuteAsync` and the concurrency test.
-- `PaymentComplianceGuardrail`: amount `> 0` and `<= 250_000m`, NPI exactly 10 digits. CODEOWNER-gated.
+- `ClaimCompliancePolicy` (`Features/SettleClaim/`): amount `> 0` and `<= 250_000m`, NPI exactly 10 digits. CODEOWNER-gated.
 - `ActivitySource`s are `COMPANYNAME.HealthcarePayments.Ingestor`, `.Saga` and `.Outbox`. `ActivityListenerHostedService` registers a listener at startup, so `traceId` is a real server-generated W3C id. Unit tests that construct the orchestrator directly do not attach the listener, so they fall back to the supplied trace id.
 - Outbox completion is fenced: `CompleteAsync`/`FailAsync` only succeed while `LockedUntil` matches the lease the worker claimed. Never "fix" a lost lease by completing unconditionally — that reintroduces the double-publish the fencing token exists to prevent.
 - All `ILogger` calls use `[LoggerMessage]` source-generated partial methods. CA1873 is enabled in `.editorconfig` and CA1848 is no longer suppressed, so expensive log arguments are never evaluated when a level is disabled; guard expensive construction with `logger.IsEnabled(...)`.
@@ -70,13 +71,13 @@ Do not add `Microsoft.AspNetCore.OpenApi` **11.x**: its Roslyn 5.11 generator fa
 
 Non-negotiable gates; each is enforced by code plus a test or CI step, not by convention.
 
-1. **Edge admission control.** `/api/claims` is gated by the `PaymentIngressPolicy` token bucket (`QueueLimit = 0`, partitioned per remote IP, immediate rejection). Never raise `QueueLimit` to "smooth" a spike: queueing is what turns a burst into a thundering herd. Rejections must stay `429` with a jittered `Retry-After` (1–5 s) so clients de-synchronize. Use `RandomNumberGenerator.GetInt32` — `Random.Shared` is rejected by `SCS0005`.
+1. **Edge admission control.** `/api/claims` is gated by the `PaymentIngressPolicy` token bucket (`QueueLimit = 0`, partitioned by `TenantId`, immediate rejection). Never raise `QueueLimit` to "smooth" a spike: queueing is what turns a burst into a thundering herd. Rejections must stay `429` with a jittered `Retry-After` (1–5 s) so clients de-synchronize. Use `RandomNumberGenerator.GetInt32` — `Random.Shared` is rejected by `SCS0005`.
 2. **Egress resilience.** The ACH client is registered through `AddHttpClient<IClearinghouseGateway, HttpClearinghouseGateway>()` + `.AddResilienceHandler("AchClearinghouseGuard", AchResiliencePipeline.Configure)`. Keep retries jittered (`UseJitter = true`), keep `FailureRatio = 0.5`, keep the 2 s per-attempt timeout, and keep `HttpClient.Timeout = InfiniteTimeSpan` so the pipeline owns timing. `MinimumThroughput = 4` is deliberate — the HTTP default of 100 would never trip on a low-volume ACH endpoint.
-3. **Single-flight.** Concurrent retries for one `ClaimId` must collapse into one saga execution (`_inFlight` + `Lazy<Task<...>>`). Do not remove the coalescing layer without replacing the invariant test.
+3. **Single-flight.** Concurrent retries for one `(TenantId, ClaimId)` must collapse into one saga execution (`_inFlight` + `Lazy<Task<...>>`). Do not remove the coalescing layer without replacing the invariant test.
 4. **Compensate on open circuit.** `BrokenCircuitException` is not a generic failure: compensate immediately, return `Compensated` with `IsTransient: true`, and let the HTTP boundary answer **503**. Never let a circuit-open outcome surface as **409**.
 5. **Supply chain.** All versions live in `Directory.Packages.props` (`ManagePackageVersionsCentrally`, transitive pinning, lockfiles). `PackageReference` must not carry `Version="..."`. CI restores `--locked-mode`, so a dependency change that skips lockfile regeneration fails the build. Analyzers are pinned and private; do not "fix" a new analyzer finding by widening `NoWarn` without an inline justification comment.
-6. **Blast radius.** Keep the SQL least-privilege block (`GRANT EXECUTE` only, `DENY` direct table access) and the frontend CSP meta tag intact. A new external origin must be added to `connect-src` explicitly — never relax to `default-src *`.
+6. **Blast radius.** Keep the SQL least-privilege block (`GRANT EXECUTE` only, `DENY` direct table access), tenant-composite keys/RLS, and the frontend CSP meta tag intact. A new external origin must be added to `connect-src` explicitly — never relax to `default-src *`.
 
 ## Review gates
 
-`.github/CODEOWNERS` requires sign-off from the owner listed in that file on `AGENTS.md`, `src/Payments.Api/Guardrails/`, `.github/workflows/`, `sql/`, `Directory.Build.props`, `Directory.Packages.props`, and `**/packages.lock.json` — expect latency on guardrail, CI, ledger-schema, and dependency changes. Code owners must have write access in the repository to be assigned, so adopters of this template must replace the listed owner; copies do not request review from the template author by default.
+`.github/CODEOWNERS` requires sign-off from the owner listed in that file on `AGENTS.md`, `src/Payments.Api/Features/SettleClaim/ClaimCompliancePolicy.cs`, `.github/workflows/`, `sql/`, `Directory.Build.props`, `Directory.Packages.props`, and `**/packages.lock.json` — expect latency on guardrail, CI, ledger-schema, and dependency changes. Code owners must have write access in the repository to be assigned, so adopters of this template must replace the listed owner; copies do not request review from the template author by default.
