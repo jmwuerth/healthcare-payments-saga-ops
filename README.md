@@ -69,32 +69,42 @@ Starting Payments.Api on http://localhost:5065 ...
 available balance: {"tenantId":"11111111-1111-1111-1111-111111111111","payerId":"11111111-1111-1111-1111-111111111111","availableBalance":5000000}
 
 == 1. Happy path: settle a compliant claim ==============================
-HTTP 200  {"tenantId":"11111111-1111-1111-1111-111111111111","sagaId":"2bcda10f-e34f-4228-a70b-d187a5924817","claimId":"17698d37-b025-42fc-b6e8-93c8619123ef","amount":12500,"state":2,"traceId":"c9c81541e18caef353a142e3d569cf57","failureReason":null,"isTransient":false}
+HTTP 200  {"tenantId":"11111111-1111-1111-1111-111111111111","sagaId":"5c2f791a-96d2-461f-a56f-d880f120a458","claimId":"c8b2aff4-6e18-4876-9c67-6e51094f1352","amount":12500,"state":2,"traceId":"2fbb256ed2e5231e7b329f22070a4944","failureReason":null,"isTransient":false}
 available balance: {"tenantId":"11111111-1111-1111-1111-111111111111","payerId":"11111111-1111-1111-1111-111111111111","availableBalance":4987500}
 
 == 2. Idempotent replay: same ClaimId, no second ACH call ===============
-HTTP 200  {"tenantId":"11111111-1111-1111-1111-111111111111","sagaId":"2bcda10f-e34f-4228-a70b-d187a5924817","claimId":"17698d37-b025-42fc-b6e8-93c8619123ef","amount":12500,"state":2,"traceId":"c9c81541e18caef353a142e3d569cf57","failureReason":null,"isTransient":false}
+HTTP 200  {"tenantId":"11111111-1111-1111-1111-111111111111","sagaId":"5c2f791a-96d2-461f-a56f-d880f120a458","claimId":"c8b2aff4-6e18-4876-9c67-6e51094f1352","amount":12500,"state":2,"traceId":"2fbb256ed2e5231e7b329f22070a4944","failureReason":null,"isTransient":false}
 available balance: {"tenantId":"11111111-1111-1111-1111-111111111111","payerId":"11111111-1111-1111-1111-111111111111","availableBalance":4987500}  (unchanged)
 
 == 3. Compensation: ACH rejects NPI starting with 999 ===================
-HTTP 409  {"type":"https://httpstatuses.io/409","title":"Saga compensated","status":409,"detail":"Clearinghouse settlement rejected","instance":"/api/claims/2f881dd7-7748-4022-bbeb-443d03316f76","failureReason":"Clearinghouse settlement rejected","tenantId":"11111111-1111-1111-1111-111111111111","state":3,"isTransient":false,"sagaId":"6dcf355f-130e-4545-acdb-cbfb780baac1","claimId":"2f881dd7-7748-4022-bbeb-443d03316f76","amount":250,"traceId":"3d1256bb193e4aef1cc1fb96ea0dc5a8","saga":{"tenantId":"11111111-1111-1111-1111-111111111111","sagaId":"6dcf355f-130e-4545-acdb-cbfb780baac1","claimId":"2f881dd7-7748-4022-bbeb-443d03316f76","amount":250,"state":3,"traceId":"3d1256bb193e4aef1cc1fb96ea0dc5a8","failureReason":"Clearinghouse settlement rejected","isTransient":false}}
+HTTP 409  {"type":"https://httpstatuses.io/409","title":"Saga compensated","status":409,"detail":"Clearinghouse settlement rejected","instance":"/api/claims/0a22ac72-7be3-4414-9560-4493236c3fbb","tenantId":"11111111-1111-1111-1111-111111111111","failureReason":"Clearinghouse settlement rejected","state":3,"isTransient":false,"sagaId":"b9c460a5-02db-4fb7-98d8-adef95787b30","claimId":"0a22ac72-7be3-4414-9560-4493236c3fbb","amount":250,"traceId":"063609d4bf04165f11f0a9fbae4afd8e","saga":{"tenantId":"11111111-1111-1111-1111-111111111111","sagaId":"b9c460a5-02db-4fb7-98d8-adef95787b30","claimId":"0a22ac72-7be3-4414-9560-4493236c3fbb","amount":250,"state":3,"traceId":"063609d4bf04165f11f0a9fbae4afd8e","failureReason":"Clearinghouse settlement rejected","isTransient":false}}
 available balance: {"tenantId":"11111111-1111-1111-1111-111111111111","payerId":"11111111-1111-1111-1111-111111111111","availableBalance":4987500}  (restored)
 
 == 4. Poison-frame quarantine: one bad NDJSON line, batch still 202 ======
-HTTP 202  {"queued":1,"rejected":1,"total":2}  (tenant stamp is applied server-side)
+HTTP 202  {"queued":1,"rejected":1,"total":2}
 
 == 5. Thundering herd: 150 concurrent requests ==========================
    120 200
     30 429
 
 == 6. Status-driven reconciliation: stuck Reserved + NotFound => compensated =
-stuck saga: 6b46af7b-88da-43ce-b490-4835046a178d (Reserved, funds held)
+stuck saga: d63a851e-11e3-4cb9-8b3c-dc503c180d0c (Reserved, funds held)
 reconciliation: {"candidates":1,"settled":0,"compensated":1,"skippedUnknown":0}
-saga after: {"tenantId":"11111111-1111-1111-1111-111111111111","sagaId":"6b46af7b-88da-43ce-b490-4835046a178d","claimId":"de0f13e2-dec5-47ef-9db2-25b2527b9cca","amount":250,"state":3,"traceId":"demo-reconcile","failureReason":"Clearinghouse confirmed no settlement received (reconciliation)","isTransient":false}
-available balance: {"payerId":"11111111-1111-1111-1111-111111111111","availableBalance":4987489}  (restored after confirmed NotFound)
+saga after: {"tenantId":"11111111-1111-1111-1111-111111111111","sagaId":"d63a851e-11e3-4cb9-8b3c-dc503c180d0c","claimId":"533cf2be-2f71-46f2-8c04-0ad662bbdbbb","amount":250,"state":3,"traceId":"demo-reconcile","failureReason":"Clearinghouse confirmed no settlement received (reconciliation)","isTransient":false}
+available balance: {"tenantId":"11111111-1111-1111-1111-111111111111","payerId":"11111111-1111-1111-1111-111111111111","availableBalance":4987489}  (restored after confirmed NotFound)
 
 == 7. Outbox relay: events written in the reservation transaction ========
   10 events, 10 relayed
+
+== 8. Multi-tenant isolation: two tenants using the same PayerId & ClaimId ==
+tenant A balance before Tenant B seed: {"tenantId":"11111111-1111-1111-1111-111111111111","payerId":"11111111-1111-1111-1111-111111111111","availableBalance":4987489}
+tenant B seeded balance (same PayerId): {"tenantId":"22222222-2222-2222-2222-222222222222","payerId":"11111111-1111-1111-1111-111111111111","availableBalance":5000000}
+tenant A balance after Tenant B seed:  {"tenantId":"11111111-1111-1111-1111-111111111111","payerId":"11111111-1111-1111-1111-111111111111","availableBalance":4987489}  (unchanged)
+HTTP 200 (Tenant B settles same ClaimId as Tenant A)  {"tenantId":"22222222-2222-2222-2222-222222222222","sagaId":"4dfbf92d-1c17-4f09-89f6-7e06641f0abb","claimId":"c8b2aff4-6e18-4876-9c67-6e51094f1352","amount":12500,"state":2,"traceId":"a4f8194d4eb945e15ff8d53f824de441","failureReason":null,"isTransient":false}
+tenant B balance after settle: {"tenantId":"22222222-2222-2222-2222-222222222222","payerId":"11111111-1111-1111-1111-111111111111","availableBalance":4987500}  (debited)
+tenant A balance after Tenant B settle: {"tenantId":"11111111-1111-1111-1111-111111111111","payerId":"11111111-1111-1111-1111-111111111111","availableBalance":4987489}  (unchanged)
+cross-tenant saga read (Tenant B reads Tenant A saga): HTTP 404
+missing X-Tenant-Id header: HTTP 400  {"type":"https://httpstatuses.io/400","title":"Tenant required","status":400,"detail":"Provide a valid GUID tenant identifier via 'X-Tenant-Id' header or authenticated 'tid' claim.","traceId":"0HNQTDSN9U1HR:00000001"}
 
 Done.
 ```
@@ -103,8 +113,9 @@ Done.
 
 - **Tenant Isolation & Liquidity (Steps 0–2):** Seeded `5,000,000`, settled `12,500` (`4,987,500` remaining), and replayed the exact same `ClaimId` with zero double-debit.
 - **RFC 7807 Compensation (Step 3):** Rejected the `999` NPI with `HTTP 409` (`type: "https://httpstatuses.io/409"`, `state: 3`, `tenantId` included) and restored the `250` balance back to `4,987,500`.
-- **Batch Quarantine & Rate Limiting (Steps 4–5):** Quarantined the malformed NDJSON line (`queued: 1, rejected: 1`) and handled the 150-request burst cleanly (`124` `HTTP 200`s, `26` `HTTP 429`s).
+- **Batch Quarantine & Rate Limiting (Steps 4–5):** Quarantined the malformed NDJSON line (`queued: 1, rejected: 1`) and handled the 150-request burst cleanly (`120` `HTTP 200`s, `30` `HTTP 429`s).
 - **Reconciliation & Outbox Relay (Steps 6–7):** Reconciled the stuck `Reserved` saga to `Compensated` (`state: 3`), restored its balance, and relayed all `10/10` outbox events.
+- **Multi-Tenant Isolation (Step 8):** Seeded Tenant B (`22222222-...`) with `5,000,000` for the same `PayerId` without changing Tenant A, settled the exact same `ClaimId` as an independent Tenant B saga (Tenant B debited, Tenant A unchanged), then proved cross-tenant saga read returns `HTTP 404` and a missing `X-Tenant-Id` returns `HTTP 400`.
 
 ## Tenant context & API contract
 

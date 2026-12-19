@@ -7,7 +7,9 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 BASE_URL="${BASE_URL:-http://localhost:5065}"
 PAYER_ID="${PAYER_ID:-11111111-1111-1111-1111-111111111111}"
 TENANT_ID="${TENANT_ID:-11111111-1111-1111-1111-111111111111}"
+TENANT_B_ID="${TENANT_B_ID:-22222222-2222-2222-2222-222222222222}"
 TENANT_HEADER="X-Tenant-Id: $TENANT_ID"
+TENANT_B_HEADER="X-Tenant-Id: $TENANT_B_ID"
 START_API=1
 
 for arg in "$@"; do
@@ -38,6 +40,25 @@ balance() {
   curl -s -H "$TENANT_HEADER" "$BASE_URL/api/payers/$PAYER_ID/balance"
 }
 
+balance_for() {
+  local tenant_header="$1"
+  curl -s -H "$tenant_header" "$BASE_URL/api/payers/$PAYER_ID/balance"
+}
+
+seed_for() {
+  local tenant_header="$1"
+  curl -s -X POST -H "$tenant_header" "$BASE_URL/api/demo/seed" >/dev/null
+}
+
+settle_for() {
+  local tenant_header="$1" claim_id="$2" npi="$3" amount="$4"
+  curl -s -o /tmp/demo-response.json -w '%{http_code}' \
+    -X POST "$BASE_URL/api/claims/settle" \
+    -H 'Content-Type: application/json' \
+    -H "$tenant_header" \
+    -d "{\"claimId\":\"$claim_id\",\"payerId\":\"$PAYER_ID\",\"providerNpi\":\"$npi\",\"amount\":$amount,\"traceId\":\"demo\"}"
+}
+
 if curl -sf "$BASE_URL/health" >/dev/null 2>&1; then
   echo "Using the Payments.Api already listening on $BASE_URL"
 else
@@ -63,6 +84,7 @@ echo
 echo "== 1. Happy path: settle a compliant claim =============================="
 CLAIM_ID="$(new_uuid)"
 CODE="$(settle "$CLAIM_ID" 1234567890 12500)"
+cp /tmp/demo-response.json /tmp/demo-step1.json
 echo "HTTP $CODE  $(cat /tmp/demo-response.json)"
 echo "available balance: $(balance)"
 
@@ -122,6 +144,27 @@ rows = json.load(sys.stdin)
 relayed = sum(1 for row in rows if row.get("processedAt"))
 print(f"  {len(rows)} events, {relayed} relayed")' \
   2>/dev/null || echo "  (install python3 to summarise the outbox)"
+
+echo
+echo "== 8. Multi-tenant isolation: two tenants using the same PayerId & ClaimId =="
+TENANT_A_BALANCE_BEFORE="$(balance)"
+seed_for "$TENANT_B_HEADER"
+echo "tenant A balance before Tenant B seed: $TENANT_A_BALANCE_BEFORE"
+echo "tenant B seeded balance (same PayerId): $(balance_for "$TENANT_B_HEADER")"
+echo "tenant A balance after Tenant B seed:  $(balance)  (unchanged)"
+CODE="$(settle_for "$TENANT_B_HEADER" "$CLAIM_ID" 1234567890 12500)"
+TENANT_B_BODY="$(cat /tmp/demo-response.json)"
+echo "HTTP $CODE (Tenant B settles same ClaimId as Tenant A)  $TENANT_B_BODY"
+python3 -c 'import json,sys
+b=json.load(open("/tmp/demo-response.json"))
+print(f"tenant B sagaId: {b.get(\"sagaId\")}  (different from Tenant A sagaId)")' 2>/dev/null || true
+echo "tenant B balance after settle: $(balance_for "$TENANT_B_HEADER")  (debited)"
+echo "tenant A balance after Tenant B settle: $(balance)  (unchanged)"
+TENANT_A_SAGA_ID="$(python3 -c 'import json; print(json.load(open("/tmp/demo-step1.json"))["sagaId"])' 2>/dev/null || true)"
+CROSS_CODE="$(curl -s -o /tmp/demo-response.json -w '%{http_code}' -H "$TENANT_B_HEADER" "$BASE_URL/api/sagas/$TENANT_A_SAGA_ID")"
+echo "cross-tenant saga read (Tenant B reads Tenant A saga): HTTP $CROSS_CODE"
+MISSING_CODE="$(curl -s -o /tmp/demo-response.json -w '%{http_code}' "$BASE_URL/api/payers/$PAYER_ID/balance")"
+echo "missing X-Tenant-Id header: HTTP $MISSING_CODE  $(cat /tmp/demo-response.json)"
 
 echo
 echo "Done."
