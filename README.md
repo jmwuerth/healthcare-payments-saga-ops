@@ -11,7 +11,7 @@
 - **Governance & supply chain:** Guardrails-as-code + CODEOWNERS-gated high-risk paths, locked restores (`packages.lock.json`), analyzers with warnings-as-errors, tests/coverage floor, and CI security gates (CodeQL, dependency review, CycloneDX SBOMs).
 - **Quick start:** `dotnet run --project src/Payments.Api` (`http://localhost:5065`), then `scripts/demo.sh`; optional UI: `cd frontend && npm install && npm start`.
 
-### The demo (Saga and reconciliation)
+### THE DEMO (Saga, Reconciliation, Tenancy)
 
 #### Quickest way (scripted)
 
@@ -47,25 +47,6 @@ scripts/demo.sh
 curl -H 'X-Tenant-Id: 11111111-1111-1111-1111-111111111111' \
   http://localhost:5065/api/payers/11111111-1111-1111-1111-111111111111/balance
 ```
-
-## Tenant context & API contract
-
-Every non-health endpoint resolves a tenant before admission control or route handling:
-
-1. Authenticated `tid` JWT claim (production path), then
-2. `X-Tenant-Id` HTTP header (local/demo path).
-
-The value must be a non-empty GUID. Missing/invalid tenant returns RFC 7807 `application/problem+json` with status `400`, `title: "Tenant required"`, and a `traceId`. `/health` and `/health/ready` are exempt.
-
-| Endpoint | Tenant behavior |
-| --- | --- |
-| `POST /api/claims/settle` | Resolves tenant; body `claimId` is scoped by tenant, not trusted as tenant input. |
-| `POST /api/claims/ingest-batch` | Resolves tenant; each NDJSON frame is stamped with that tenant before entering the bounded channel. |
-| `GET /api/payers/{payerId}/balance` | Returns the resolved tenant's balance only. |
-| `GET /api/sagas/{sagaId}` | Returns `404` when the saga belongs to another tenant. |
-| `GET /api/demo/outbox`, `POST /api/demo/*` | Development only; tenant-scoped. |
-
-Responses include additive `tenantId` fields on saga records, balance projections, `409`/`503` problem documents, and all outbox event payloads (`ClaimFundsReserved.v1`, `ClaimSettled.v1`, `ClaimCompensated.v1`). A `400` tenant problem carries `traceId` but deliberately omits `tenantId` because no valid tenant was resolved. Rate limiting partitions the token bucket by tenant so one tenant's burst cannot exhaust another tenant's quota. In Production, register authentication before `TenantResolutionMiddleware` so the `tid` claim is validated; the Angular demo client stores its tenant id in `localStorage.tenantId` and sends it as `X-Tenant-Id`.
 
 ## Optional Angular UI
 
@@ -125,6 +106,27 @@ Done.
 - **Batch Quarantine & Rate Limiting (Steps 4–5):** Quarantined the malformed NDJSON line (`queued: 1, rejected: 1`) and handled the 150-request burst cleanly (`124` `HTTP 200`s, `26` `HTTP 429`s).
 - **Reconciliation & Outbox Relay (Steps 6–7):** Reconciled the stuck `Reserved` saga to `Compensated` (`state: 3`), restored its balance, and relayed all `10/10` outbox events.
 
+## Tenant context & API contract
+
+Every non-health endpoint resolves a tenant before admission control or route handling:
+
+1. Authenticated `tid` JWT claim (production path), then
+2. `X-Tenant-Id` HTTP header (local/demo path).
+
+The value must be a non-empty GUID. Missing/invalid tenant returns RFC 7807 `application/problem+json` with status `400`, `title: "Tenant required"`, and a `traceId`. `/health` and `/health/ready` are exempt.
+
+| Endpoint | Tenant behavior |
+| --- | --- |
+| `POST /api/claims/settle` | Resolves tenant; body `claimId` is scoped by tenant, not trusted as tenant input. |
+| `POST /api/claims/ingest-batch` | Resolves tenant; each NDJSON frame is stamped with that tenant before entering the bounded channel. |
+| `GET /api/payers/{payerId}/balance` | Returns the resolved tenant's balance only. |
+| `GET /api/sagas/{sagaId}` | Returns `404` when the saga belongs to another tenant. |
+| `GET /api/demo/outbox`, `POST /api/demo/*` | Development only; tenant-scoped. |
+
+Responses include additive `tenantId` fields on saga records, balance projections, `409`/`503` problem documents, and all outbox event payloads (`ClaimFundsReserved.v1`, `ClaimSettled.v1`, `ClaimCompensated.v1`). A `400` tenant problem carries `traceId` but deliberately omits `tenantId` because no valid tenant was resolved. Rate limiting partitions the token bucket by tenant so one tenant's burst cannot exhaust another tenant's quota. In Production, register authentication before `TenantResolutionMiddleware` so the `tid` claim is validated; the Angular demo client stores its tenant id in `localStorage.tenantId` and sends it as `X-Tenant-Id`.
+
+## DESCRIPTION OF REPOSITORY
+
 A financial-engineering reference implementation and GitHub Repository Template built with **.NET 10 (C#)**, **T-SQL**, and **Angular**. It is deliberately self-contained: the runnable demo needs no database, broker, or container runtime.
 
 This repository demonstrates two core pillars required for high-throughput financial and healthcare payment systems:
@@ -132,6 +134,39 @@ This repository demonstrates two core pillars required for high-throughput finan
 2. **Engineering Governance & Guardrails-as-Code:** Enforcing bank-ready standards at the template level via `AGENTS.md` (for OpenCode/Copilot), dual-control `.github/CODEOWNERS` reviews, and mandatory CI/CD concurrency, formatting and coverage gates.
 
 ---
+
+## Architecture: Vertical Slices, Shared Modules & Tenancy
+
+### Vertical Slices (`src/Payments.Api/Features/`)
+Instead of grouping files by technical role (like `Controllers/`, `Services/`, `Repositories/`), the API is organized into **6 self-contained feature slices**, where each folder holds everything needed for that specific use case:
+
+| **Vertical Slice** | **Purpose** |
+|---|---|
+| **`SettleClaim`** | Orchestrates the core payment saga—reserving payer liquidity, invoking the clearinghouse, and settling or compensating claims. |
+| **`IngestClaimBatch`** | Accepts bulk NDJSON claim streams (`HTTP 202`), quarantines malformed poison frames, and queues valid claims via `ClaimBatchConsumerWorker`. |
+| **`ReconcileStuckSagas`** | Runs `SagaReconciliationWorker` to detect sagas stuck in `Reserved` state, query the clearinghouse, and settle or compensate them. |
+| **`GetPayerBalance`** | Queries the available liquidity balance for a specific payer within the active tenant. |
+| **`GetSagaStatus`** | Retrieves the current state, trace ID, and failure details of a payment saga (enforcing tenant ownership). |
+| **`Demo`** | Seeds payer liquidity (`DemoDataSeeder`), simulates stuck sagas, and inspects outbox relay snapshots for local/CI demos. |
+
+### Shared Infrastructure (`src/Payments.Api/Shared/`)
+Cross-cutting capabilities used across multiple slices live in **5 shared modules**:
+
+- **`Tenancy`**: Resolves and validates the tenant context on incoming requests.
+- **`Ledger`**: Manages tenant-scoped payer balances, fund reservations, and compensations.
+- **`Outbox`**: Persists domain events in the reservation transaction and relays them reliably.
+- **`Clearinghouse`**: Wraps the simulated ACH gateway (`SimulatedClearinghouseGateway`) with Polly resilience pipelines (`AchResiliencePipeline`).
+- **`Observability`**: Configures OpenTelemetry tracing and `ActivityListenerHostedService`.
+
+### Tenants (Multi-Tenant Isolation)
+Tenants are **dynamic runtime entities** rather than hardcoded folders—any valid GUID can act as an isolated tenant:
+
+- **How a tenant is identified:** Every non-health HTTP request must supply a tenant GUID via the **`X-Tenant-Id` header** or a **JWT `tid` claim** (otherwise the middleware returns `HTTP 400 Bad Request`).
+- **Demo tenant:** `scripts/demo.sh` and `DemoDataSeeder` use **`11111111-1111-1111-1111-111111111111`** as the default demo tenant ID.
+- **How data is isolated (Composite Keys):**
+  - **Ledger balances:** Keyed by `(TenantId, PayerId)` so two tenants can share the same payer ID without sharing funds.
+  - **Idempotency & single-flight locks:** Keyed by `(TenantId, ClaimId)` so two tenants submitting the same `ClaimId` are processed independently.
+  - **Sagas & Outbox events:** Tagged with `TenantId`, ensuring cross-tenant reads (`GetSagaStatus`, `GetPayerBalance`) return `404 Not Found`.
 
 ## Repository Structure
 
