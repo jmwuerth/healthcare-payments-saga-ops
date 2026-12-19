@@ -27,7 +27,7 @@ public sealed class TenantResolutionTests
         Assert.Equal(StatusCodes.Status400BadRequest, context.Response.StatusCode);
         Assert.Equal("application/problem+json", context.Response.ContentType);
         context.Response.Body.Position = 0;
-        using JsonDocument problem = JsonDocument.Parse(context.Response.Body);
+        using JsonDocument problem = await JsonDocument.ParseAsync(context.Response.Body);
         Assert.Equal("Tenant required", problem.RootElement.GetProperty("title").GetString());
         Assert.Equal(400, problem.RootElement.GetProperty("status").GetInt32());
         Assert.False(string.IsNullOrWhiteSpace(problem.RootElement.GetProperty("traceId").GetString()));

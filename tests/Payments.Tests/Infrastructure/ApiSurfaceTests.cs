@@ -149,8 +149,8 @@ public sealed class ApiSurfaceTests
         Assert.Equal(HttpStatusCode.OK, response.StatusCode);
         Assert.Equal(TestTenant.Default, result.TenantId);
 
-        Assert.Equal(HttpStatusCode.NotFound, await other.GetAsync($"/api/sagas/{result.SagaId}"));
-        Assert.Equal(HttpStatusCode.OK, await owner.GetAsync($"/api/sagas/{result.SagaId}"));
+        Assert.Equal(HttpStatusCode.NotFound, (await other.GetAsync($"/api/sagas/{result.SagaId}")).StatusCode);
+        Assert.Equal(HttpStatusCode.OK, (await owner.GetAsync($"/api/sagas/{result.SagaId}")).StatusCode);
         Assert.Equal(0m, (await other.GetFromJsonAsync<BalanceDto>($"/api/payers/{DemoDataSeeder.PrimaryPayerId}/balance"))!.AvailableBalance);
     }
 
