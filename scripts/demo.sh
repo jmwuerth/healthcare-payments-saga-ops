@@ -6,6 +6,8 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 BASE_URL="${BASE_URL:-http://localhost:5065}"
 PAYER_ID="${PAYER_ID:-11111111-1111-1111-1111-111111111111}"
+TENANT_ID="${TENANT_ID:-11111111-1111-1111-1111-111111111111}"
+TENANT_HEADER="X-Tenant-Id: $TENANT_ID"
 START_API=1
 
 for arg in "$@"; do
@@ -28,11 +30,12 @@ settle() {
   curl -s -o /tmp/demo-response.json -w '%{http_code}' \
     -X POST "$BASE_URL/api/claims/settle" \
     -H 'Content-Type: application/json' \
+    -H "$TENANT_HEADER" \
     -d "{\"claimId\":\"$claim_id\",\"payerId\":\"$PAYER_ID\",\"providerNpi\":\"$npi\",\"amount\":$amount,\"traceId\":\"demo\"}"
 }
 
 balance() {
-  curl -s "$BASE_URL/api/payers/$PAYER_ID/balance"
+  curl -s -H "$TENANT_HEADER" "$BASE_URL/api/payers/$PAYER_ID/balance"
 }
 
 if curl -sf "$BASE_URL/health" >/dev/null 2>&1; then
@@ -53,7 +56,7 @@ curl -sf "$BASE_URL/health" >/dev/null 2>&1 || { echo "API did not become health
 
 echo
 echo "== 0. Seed payer liquidity =============================================="
-curl -s -X POST "$BASE_URL/api/demo/seed" >/dev/null
+curl -s -X POST -H "$TENANT_HEADER" "$BASE_URL/api/demo/seed" >/dev/null
 echo "available balance: $(balance)"
 
 echo
@@ -81,7 +84,8 @@ printf '{"claimId":"%s","payerId":"%s","providerNpi":"1234567890","amount":10}\n
   "$(new_uuid)" "$PAYER_ID" \
   | curl -s -o /tmp/demo-response.json -w 'HTTP %{http_code}  ' \
       -X POST "$BASE_URL/api/claims/ingest-batch" \
-      -H 'Content-Type: application/x-ndjson' --data-binary @-
+      -H 'Content-Type: application/x-ndjson' \
+      -H "$TENANT_HEADER" --data-binary @-
 cat /tmp/demo-response.json
 echo
 
@@ -90,6 +94,7 @@ echo "== 5. Thundering herd: 150 concurrent requests =========================="
 seq 1 150 | xargs -P 50 -I{} curl -s -o /dev/null -w '%{http_code}\n' \
   -X POST "$BASE_URL/api/claims/settle" \
   -H 'Content-Type: application/json' \
+  -H "$TENANT_HEADER" \
   -d "{\"claimId\":\"$(new_uuid)\",\"payerId\":\"$PAYER_ID\",\"providerNpi\":\"1234567890\",\"amount\":1,\"traceId\":\"burst\"}" \
   | sort | uniq -c | sed 's/^/  /'
 
@@ -97,20 +102,21 @@ echo
 echo "== 6. Status-driven reconciliation: stuck Reserved + NotFound => compensated ="
 curl -s -X POST "$BASE_URL/api/demo/simulate-stuck-reservation" \
   -H 'Content-Type: application/json' \
+  -H "$TENANT_HEADER" \
   -d '{"amount":250,"providerNpi":"1234567890","ageSeconds":300,"clearinghouseStatus":"NotFound","traceId":"demo-reconcile"}' \
   > /tmp/demo-stuck.json
 SAGA_ID=$(python3 -c 'import json; print(json.load(open("/tmp/demo-stuck.json"))["sagaId"])' 2>/dev/null || true)
 echo "stuck saga: ${SAGA_ID:-unknown} (Reserved, funds held)"
-curl -s -X POST "$BASE_URL/api/demo/reconciliation/run" > /tmp/demo-reconcile.json
+curl -s -X POST -H "$TENANT_HEADER" "$BASE_URL/api/demo/reconciliation/run" > /tmp/demo-reconcile.json
 echo "reconciliation: $(cat /tmp/demo-reconcile.json)"
 if [ -n "$SAGA_ID" ]; then
-  echo "saga after: $(curl -s "$BASE_URL/api/sagas/$SAGA_ID")"
+  echo "saga after: $(curl -s -H "$TENANT_HEADER" "$BASE_URL/api/sagas/$SAGA_ID")"
 fi
 echo "available balance: $(balance)  (restored after confirmed NotFound)"
 
 echo
 echo "== 7. Outbox relay: events written in the reservation transaction ========"
-curl -s "$BASE_URL/api/demo/outbox" \
+curl -s -H "$TENANT_HEADER" "$BASE_URL/api/demo/outbox" \
   | python3 -c 'import json,sys
 rows = json.load(sys.stdin)
 relayed = sum(1 for row in rows if row.get("processedAt"))

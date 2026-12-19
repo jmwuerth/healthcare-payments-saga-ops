@@ -5,9 +5,9 @@
 ## TL;DR
 
 - **What it is:** A self-contained .NET 10 (C#) + Angular reference template for healthcare claim-payment settlement. It demonstrates safe payment workflows without requiring a database, message broker, or container runtime.
-- **Core patterns:** Saga orchestration with compensating refunds (instead of 2PC); idempotent `ClaimId` (client idempotency key: rotated on successful **200 OK**, preserved on **409 Conflict** for safe retries; server correlates work via **Saga ID**, requests via **Trace ID**) with single-flight coalescing; and non-blocking NDJSON ingestion using `System.IO.Pipelines` into a bounded `Channel<T>` (backpressure/poison-frame quarantine). The Angular demo uses `exhaustMap` so rapid clicks send one in-flight `POST /api/claims/settle` (visible in DevTools Network), showing key rotation vs preserved-key retries.
-- **Safety & resilience:** Post-reservation compliance/ACH checks that compensate on failure; RFC 7807 `problem+json` outcomes (`409` business/compensation, `503` transient circuit-open); token-bucket admission control with jittered `429 Retry-After`.
-- **Stuck-saga reconciliation:** A periodic background worker scans stale `Reserved` sagas, queries clearinghouse settlement status, and converges state only on confirmed outcomes (mark `Settled` on confirmed settlement; compensate on confirmed not-found/failed). Unknown/pending lookups are a conservative no-op fallback (never age-only compensation, never a second ACH settlement).
+- **Core patterns:** Saga orchestration with compensating refunds (instead of 2PC); tenant-scoped idempotency keyed by `(TenantId, ClaimId)` (client `ClaimId` rotated on successful **200 OK**, preserved on **409 Conflict** for safe retries; server correlates work via **Saga ID**, requests via **Trace ID**) with single-flight coalescing; and non-blocking NDJSON ingestion using `System.IO.Pipelines` into a bounded `Channel<T>` (backpressure/poison-frame quarantine). The Angular demo uses `exhaustMap` so rapid clicks send one in-flight `POST /api/claims/settle` (visible in DevTools Network), showing key rotation vs preserved-key retries.
+- **Safety & resilience:** Post-reservation compliance/ACH checks that compensate on failure; RFC 7807 `problem+json` outcomes (`400` missing/invalid tenant, `409` business/compensation, `503` transient circuit-open); tenant-partitioned token-bucket admission control with jittered `429 Retry-After`.
+- **Stuck-saga reconciliation:** A periodic background worker scans stale `Reserved` sagas round-robin across tenants, queries clearinghouse settlement status, and converges state only on confirmed outcomes (mark `Settled` on confirmed settlement; compensate on confirmed not-found/failed). Unknown/pending lookups are a conservative no-op fallback (never age-only compensation, never a second ACH settlement).
 - **Governance & supply chain:** Guardrails-as-code + CODEOWNERS-gated high-risk paths, locked restores (`packages.lock.json`), analyzers with warnings-as-errors, tests/coverage floor, and CI security gates (CodeQL, dependency review, CycloneDX SBOMs).
 - **Quick start:** `dotnet run --project src/Payments.Api` (`http://localhost:5065`), then `scripts/demo.sh`; optional UI: `cd frontend && npm install && npm start`.
 
@@ -23,12 +23,13 @@ scripts/demo.sh
 
 What it does (`scripts/demo.sh`):
 - If nothing is listening on `http://localhost:5065`, it starts `Payments.Api` in the background (`dotnet run --project src/Payments.Api --configuration Release`, log: `/tmp/payments-api-demo.log`).
-- Waits for `/health`, then seeds demo payer liquidity (`POST /api/demo/seed`).
+- Waits for tenant-agnostic `/health`, then seeds demo payer liquidity (`POST /api/demo/seed`) with the demo tenant header.
+- Sends `X-Tenant-Id` on every tenant-scoped request (settle, ingest, balance, saga reads, demo/outbox). The default is the demo tenant GUID `11111111-1111-1111-1111-111111111111`.
 - Runs the scenarios and prints each result: happy-path settle (200), idempotent replay of the same `claimId` (200, balance unchanged), compensation for an NPI starting with `999` (409, funds restored), poison NDJSON frame quarantine (202 with queued/rejected counts), a 150-request burst (429s from rate limiting), status-driven reconciliation of a stuck reservation, and an outbox summary.
 
 > **Note (demo NPI `999...`):** In this demo, an NPI starting with `999` (e.g., `9990000000`) is a deterministic test trigger in `SimulatedClearinghouseGateway` (`StartsWith("999")`), not a real-world NPI validation rule. It simulates an ACH/clearinghouse rejection after reservation so the saga compensates and returns `409` with funds restored. The compliance guardrail only requires a 10-digit numeric NPI; it does not perform Luhn or NPPES validation.
 
-You can override the target with `BASE_URL=...` (and `PAYER_ID=...`) if needed.
+You can override the target with `BASE_URL=...`, `PAYER_ID=...`, and `TENANT_ID=...` if needed. Two tenants may submit the same `claimId`; they are distinct idempotency keys. In production the tenant comes from the authenticated `tid` JWT claim; the header is the local/demo fallback.
 
 ## Manual / interactive option
 
@@ -41,7 +42,30 @@ dotnet run --project src/Payments.Api
 ```bash
 # Terminal 2: run the scripted walkthrough against the running API
 scripts/demo.sh
+
+# Or call a tenant-scoped endpoint manually
+curl -H 'X-Tenant-Id: 11111111-1111-1111-1111-111111111111' \
+  http://localhost:5065/api/payers/11111111-1111-1111-1111-111111111111/balance
 ```
+
+## Tenant context & API contract
+
+Every non-health endpoint resolves a tenant before admission control or route handling:
+
+1. Authenticated `tid` JWT claim (production path), then
+2. `X-Tenant-Id` HTTP header (local/demo path).
+
+The value must be a non-empty GUID. Missing/invalid tenant returns RFC 7807 `application/problem+json` with status `400`, `title: "Tenant required"`, and a `traceId`. `/health` and `/health/ready` are exempt.
+
+| Endpoint | Tenant behavior |
+| --- | --- |
+| `POST /api/claims/settle` | Resolves tenant; body `claimId` is scoped by tenant, not trusted as tenant input. |
+| `POST /api/claims/ingest-batch` | Resolves tenant; each NDJSON frame is stamped with that tenant before entering the bounded channel. |
+| `GET /api/payers/{payerId}/balance` | Returns the resolved tenant's balance only. |
+| `GET /api/sagas/{sagaId}` | Returns `404` when the saga belongs to another tenant. |
+| `GET /api/demo/outbox`, `POST /api/demo/*` | Development only; tenant-scoped. |
+
+Responses include additive `tenantId` fields on saga records, balance projections, `409`/`503` problem documents, and all outbox event payloads (`ClaimFundsReserved.v1`, `ClaimSettled.v1`, `ClaimCompensated.v1`). A `400` tenant problem carries `traceId` but deliberately omits `tenantId` because no valid tenant was resolved. Rate limiting partitions the token bucket by tenant so one tenant's burst cannot exhaust another tenant's quota. In Production, register authentication before `TenantResolutionMiddleware` so the `tid` claim is validated; the Angular demo client stores its tenant id in `localStorage.tenantId` and sends it as `X-Tenant-Id`.
 
 ## Optional Angular UI
 
@@ -61,22 +85,22 @@ This proxies `/api` to `http://localhost:5065` (see `frontend/proxy.conf.json`).
 Starting Payments.Api on http://localhost:5065 ...
 
 == 0. Seed payer liquidity ==============================================
-available balance: {"payerId":"11111111-1111-1111-1111-111111111111","availableBalance":5000000}
+available balance: {"tenantId":"11111111-1111-1111-1111-111111111111","payerId":"11111111-1111-1111-1111-111111111111","availableBalance":5000000}
 
 == 1. Happy path: settle a compliant claim ==============================
-HTTP 200  {"sagaId":"2bcda10f-e34f-4228-a70b-d187a5924817","claimId":"17698d37-b025-42fc-b6e8-93c8619123ef","amount":12500,"state":2,"traceId":"c9c81541e18caef353a142e3d569cf57","failureReason":null,"isTransient":false}
-available balance: {"payerId":"11111111-1111-1111-1111-111111111111","availableBalance":4987500}
+HTTP 200  {"tenantId":"11111111-1111-1111-1111-111111111111","sagaId":"2bcda10f-e34f-4228-a70b-d187a5924817","claimId":"17698d37-b025-42fc-b6e8-93c8619123ef","amount":12500,"state":2,"traceId":"c9c81541e18caef353a142e3d569cf57","failureReason":null,"isTransient":false}
+available balance: {"tenantId":"11111111-1111-1111-1111-111111111111","payerId":"11111111-1111-1111-1111-111111111111","availableBalance":4987500}
 
 == 2. Idempotent replay: same ClaimId, no second ACH call ===============
-HTTP 200  {"sagaId":"2bcda10f-e34f-4228-a70b-d187a5924817","claimId":"17698d37-b025-42fc-b6e8-93c8619123ef","amount":12500,"state":2,"traceId":"c9c81541e18caef353a142e3d569cf57","failureReason":null,"isTransient":false}
-available balance: {"payerId":"11111111-1111-1111-1111-111111111111","availableBalance":4987500}  (unchanged)
+HTTP 200  {"tenantId":"11111111-1111-1111-1111-111111111111","sagaId":"2bcda10f-e34f-4228-a70b-d187a5924817","claimId":"17698d37-b025-42fc-b6e8-93c8619123ef","amount":12500,"state":2,"traceId":"c9c81541e18caef353a142e3d569cf57","failureReason":null,"isTransient":false}
+available balance: {"tenantId":"11111111-1111-1111-1111-111111111111","payerId":"11111111-1111-1111-1111-111111111111","availableBalance":4987500}  (unchanged)
 
 == 3. Compensation: ACH rejects NPI starting with 999 ===================
-HTTP 409  {"type":"https://httpstatuses.io/409","title":"Saga compensated","status":409,"detail":"Clearinghouse settlement rejected","instance":"/api/claims/2f881dd7-7748-4022-bbeb-443d03316f76","failureReason":"Clearinghouse settlement rejected","state":3,"isTransient":false,"sagaId":"6dcf355f-130e-4545-acdb-cbfb780baac1","claimId":"2f881dd7-7748-4022-bbeb-443d03316f76","amount":250,"traceId":"3d1256bb193e4aef1cc1fb96ea0dc5a8","saga":{"sagaId":"6dcf355f-130e-4545-acdb-cbfb780baac1","claimId":"2f881dd7-7748-4022-bbeb-443d03316f76","amount":250,"state":3,"traceId":"3d1256bb193e4aef1cc1fb96ea0dc5a8","failureReason":"Clearinghouse settlement rejected","isTransient":false}}
-available balance: {"payerId":"11111111-1111-1111-1111-111111111111","availableBalance":4987500}  (restored)
+HTTP 409  {"type":"https://httpstatuses.io/409","title":"Saga compensated","status":409,"detail":"Clearinghouse settlement rejected","instance":"/api/claims/2f881dd7-7748-4022-bbeb-443d03316f76","failureReason":"Clearinghouse settlement rejected","tenantId":"11111111-1111-1111-1111-111111111111","state":3,"isTransient":false,"sagaId":"6dcf355f-130e-4545-acdb-cbfb780baac1","claimId":"2f881dd7-7748-4022-bbeb-443d03316f76","amount":250,"traceId":"3d1256bb193e4aef1cc1fb96ea0dc5a8","saga":{"tenantId":"11111111-1111-1111-1111-111111111111","sagaId":"6dcf355f-130e-4545-acdb-cbfb780baac1","claimId":"2f881dd7-7748-4022-bbeb-443d03316f76","amount":250,"state":3,"traceId":"3d1256bb193e4aef1cc1fb96ea0dc5a8","failureReason":"Clearinghouse settlement rejected","isTransient":false}}
+available balance: {"tenantId":"11111111-1111-1111-1111-111111111111","payerId":"11111111-1111-1111-1111-111111111111","availableBalance":4987500}  (restored)
 
 == 4. Poison-frame quarantine: one bad NDJSON line, batch still 202 ======
-HTTP 202  {"queued":1,"rejected":1,"total":2}
+HTTP 202  {"queued":1,"rejected":1,"total":2}  (tenant stamp is applied server-side)
 
 == 5. Thundering herd: 150 concurrent requests ==========================
    120 200
@@ -85,7 +109,7 @@ HTTP 202  {"queued":1,"rejected":1,"total":2}
 == 6. Status-driven reconciliation: stuck Reserved + NotFound => compensated =
 stuck saga: 6b46af7b-88da-43ce-b490-4835046a178d (Reserved, funds held)
 reconciliation: {"candidates":1,"settled":0,"compensated":1,"skippedUnknown":0}
-saga after: {"sagaId":"6b46af7b-88da-43ce-b490-4835046a178d","claimId":"de0f13e2-dec5-47ef-9db2-25b2527b9cca","amount":250,"state":3,"traceId":"demo-reconcile","failureReason":"Clearinghouse confirmed no settlement received (reconciliation)","isTransient":false}
+saga after: {"tenantId":"11111111-1111-1111-1111-111111111111","sagaId":"6b46af7b-88da-43ce-b490-4835046a178d","claimId":"de0f13e2-dec5-47ef-9db2-25b2527b9cca","amount":250,"state":3,"traceId":"demo-reconcile","failureReason":"Clearinghouse confirmed no settlement received (reconciliation)","isTransient":false}
 available balance: {"payerId":"11111111-1111-1111-1111-111111111111","availableBalance":4987489}  (restored after confirmed NotFound)
 
 == 7. Outbox relay: events written in the reservation transaction ========
@@ -106,11 +130,11 @@ This repository demonstrates two core pillars required for high-throughput finan
 
 ```text
 ├── .github/
-│   ├── CODEOWNERS                  # Dual-control approval rules for SQL, Guardrails & CI/CD
+│   ├── CODEOWNERS                  # Dual-control approval rules for SQL, settlement guardrail & CI/CD
 │   └── workflows/
 │       └── ci-cd.yml               # Blocks PRs/merges unless .NET, xUnit & Angular AOT gates pass
 ├── docs/
-│   ├── ARCHITECTURE.md             # Deep dive: 2PC vs. Saga/Outbox & Pipelines backpressure
+│   ├── ARCHITECTURE.md             # Deep dive: 2PC vs. Saga/Outbox, tenant isolation & Pipelines backpressure
 │   ├── images/saga-idempotency-demo.png # Split-screen UI + DevTools Network proof of idempotency.
 │   └── images/saga-compensation-409-demo.png # 409 Conflict proof: automatic compensation + preserved key.
 ├── frontend/
@@ -119,43 +143,39 @@ This repository demonstrates two core pillars required for high-throughput finan
 │   ├── proxy.conf.json               # Forwards /api to http://localhost:5065 (real Payments.Api)
 │   ├── proxy.mock.conf.json          # Forwards /api to http://localhost:3000 (offline mock)
 │   └── src/
-│       ├── index.html                # Mounts <app-claim-settlement>
+│       ├── index.html                # Mounts <app-claim-settlement> with strict CSP
 │       ├── main.ts                   # Bootstrap with provideHttpClient()
 │       └── app/
+│           ├── claim-api.service.ts  # Sends X-Tenant-Id on every tenant-scoped request
 │           └── claim-settlement.component.ts # Angular standalone UI with exhaustMap double-click guard
 ├── sql/
-│   └── 001_init_ledger_and_outbox.sql # Atomic balance reservation + Transactional Outbox DDL/SP
+│   └── 001_init_ledger_and_outbox.sql # Tenant-composite keys, atomic reservation, outbox DDL/SP + optional RLS
 ├── src/Payments.Api/
-│   ├── Guardrails/
-│   │   └── PaymentComplianceGuardrail.cs # Deterministic policy & NPI invariants
-│   ├── Hosting/
-│   │   ├── AchResiliencePipeline.cs      # Jittered retry + circuit breaker for ACH egress
-│   │   ├── ActivityListenerHostedService.cs # Real W3C trace ids for saga + ingest spans
-│   │   ├── ClaimSagaConsumerWorker.cs    # Drains the bounded channel
-│   │   ├── DemoDataSeeder.cs             # Development-only payer liquidity
-│   │   ├── HttpClearinghouseGateway.cs   # ACH client (falls back to simulator when BaseUrl unset)
-│   │   ├── SagaReconciliationWorker.cs   # Status-driven reconciliation for stale Reserved sagas
-│   │   └── SimulatedClearinghouseGateway.cs # Deterministic ACH + reconciliation status simulator
-│   ├── Outbox/
-│   │   ├── IOutboxStore.cs               # Leased, fenced in-memory outbox
-│   │   └── OutboxRelayWorker.cs          # PeriodicTimer relay with fencing tokens
-│   ├── Pipelines/
-│   │   └── ClaimStreamIngestor.cs        # Pipelines + bounded channel + poison quarantine
-│   ├── Sagas/
-│   │   └── ClaimPaymentSagaOrchestrator.cs # Saga coordinator + compensating refunds
-│   └── Program.cs                        # Minimal API, health, read model, demo/reconciliation endpoints
+│   ├── Features/
+│   │   ├── SettleClaim/              # POST /api/claims/settle + handler + ClaimCompliancePolicy
+│   │   ├── IngestClaimBatch/         # POST /api/claims/ingest-batch + Pipelines + bounded channel drain
+│   │   ├── ReconcileStuckSagas/      # Fair, status-driven reconciliation worker
+│   │   ├── GetSagaStatus/            # GET /api/sagas/{id} (tenant-scoped read)
+│   │   ├── GetPayerBalance/          # GET /api/payers/{id}/balance (tenant-scoped read)
+│   │   └── Demo/                     # Development-only seed/simulate/reconcile endpoints
+│   ├── Shared/
+│   │   ├── Ledger/                   # Composite tenant/payer/claim keys, saga state, in-memory ledger
+│   │   ├── Outbox/                   # Leased/fenced outbox store & relay worker
+│   │   ├── Clearinghouse/            # ACH HTTP client, simulator, Polly resilience, tenant-aware status
+│   │   ├── Tenancy/                  # TenantContext, header/JWT resolution, tenant-partitioned rate limit
+│   │   └── Observability/            # ActivityListener for real W3C trace ids
+│   └── Program.cs                    # Composition root: DI, middleware, endpoint mapping
 ├── scripts/
-│   └── demo.sh                           # 200 / 409 / replay / poison / 429 / reconciliation walkthrough
+│   └── demo.sh                       # 200 / 409 / replay / poison / 429 / reconciliation walkthrough
 ├── tests/Payments.Tests/
-│   ├── PaymentSagaAndPipelineTests.cs    # Race-condition, compensation & replay tests
-│   ├── ResilienceAndThunderingHerdTests.cs # 429, circuit breaker, coalescing
-│   ├── ClaimStreamIngestorTests.cs       # Poison frames, trailing frame, CRLF
-│   ├── OutboxRelayTests.cs               # Lease, fencing token, dead-letter
-│   ├── SagaReadModelTests.cs             # Read model + outbox integration
-│   ├── SagaReconciliationWorkerTests.cs  # Status-driven stale-saga convergence tests
-│   └── ApiSurfaceTests.cs                # HTTP status mapping and ProblemDetails
-└── AGENTS.md                             # AI coding assistant constraints (OpenCode / Copilot)
+│   ├── Features/                     # Tests mirrored to feature slices
+│   ├── Infrastructure/               # API surface + resilience/thundering-herd tests
+│   ├── Shared/                       # Outbox + tenant isolation tests
+│   └── TestTenant.cs                 # Stable demo/default tenant used by tests
+└── AGENTS.md                         # AI coding assistant constraints (OpenCode / Copilot)
 ```
+
+Tenant state boundaries are explicit: balances are keyed by `(TenantId, PayerId)`, idempotency and single-flight by `(TenantId, ClaimId)`, outbox messages carry `TenantId` in both the envelope and event payload, and stale-saga selection round-robins across tenants.
 
 ---
 
@@ -175,14 +195,16 @@ flowchart TD
 
     subgraph INGRESS["Tier 2 · Ingress · .NET 10 Minimal API (Program.cs)"]
         direction TB
-        RATE["PaymentIngressPolicy token bucket · 100 burst / 50 per second · QueueLimit 0 · 429 with jittered Retry-After 1-5s"]
+        TENANT["TenantResolutionMiddleware · tid JWT claim or X-Tenant-Id header · 400 problem+json when missing/invalid"]
+        RATE["PaymentIngressPolicy token bucket · partitioned by TenantId · 100 burst / 50 per second · QueueLimit 0 · 429 with jittered Retry-After 1-5s"]
         SETTLE["POST /api/claims/settle · synchronous saga execution"]
         BATCH["POST /api/claims/ingest-batch · NDJSON request body"]
         ING["ClaimStreamIngestor · System.IO.Pipelines fill and read loops · newline framing · Utf8JsonReader"]
         CHAN["Bounded Channel of ClaimPaymentCommand · capacity 10,000 · FullMode Wait backpressure"]
-        WORKER["ClaimSagaConsumerWorker · BackgroundService · awaits orchestrator per frame"]
+        WORKER["ClaimBatchConsumerWorker · BackgroundService · awaits SettleClaimHandler per frame"]
         ACC["202 Accepted · queued and rejected frame counts"]
         POISON["Malformed NDJSON line · quarantined and counted · batch still returns 202"]
+        TENANT --> RATE
         RATE --> SETTLE
         RATE --> BATCH
         BATCH --> ING
@@ -192,21 +214,21 @@ flowchart TD
         ING -.-> POISON
     end
 
-    KEY -->|"POST /api/claims/settle"| RATE
+    KEY -->|"POST /api/claims/settle"| TENANT
 
-    subgraph SAGA["Tier 3 · Saga Orchestration (ClaimPaymentSagaOrchestrator)"]
+    subgraph SAGA["Tier 3 · SettleClaim Feature (SettleClaimHandler)"]
         direction TB
-        COALESCE["Single-flight coalescing · ConcurrentDictionary of Lazy Task keyed by ClaimId · 50 duplicate retries collapse into 1 execution"]
-        S1["Step 1 · InMemoryPaymentLedgerStore.TryReserveFundsAsync · ClaimId idempotency gate"]
-        S1A["ClaimId already Settled · short-circuit · return cached SagaExecutionRecord"]
-        S1B["ClaimId still Reserved · reject duplicate in-flight attempt"]
-        S1C["ClaimId Compensated · drop stale key · reserve cleanly on retry"]
+        COALESCE["Single-flight coalescing · ConcurrentDictionary of Lazy Task keyed by (TenantId, ClaimId) · 50 duplicate retries collapse into 1 execution per tenant"]
+        S1["Step 1 · InMemoryPaymentLedgerStore.TryReserveFundsAsync · (TenantId, ClaimId) idempotency gate"]
+        S1A["Tenant+Claim already Settled · short-circuit · return cached SagaExecutionRecord"]
+        S1B["Tenant+Claim still Reserved · reject duplicate in-flight attempt"]
+        S1C["Tenant+Claim Compensated · drop stale key · reserve cleanly on retry"]
         S1D["AvailableBalance below amount · reject with empty SagaId"]
-        S2["Step 2 · PaymentComplianceGuardrail.Validate · amount above 0 · at most $250,000 · exactly 10 numeric NPI digits"]
+        S2["Step 2 · ClaimCompliancePolicy.Validate · amount above 0 · at most $250,000 · exactly 10 numeric NPI digits"]
         S3["Step 3 · HttpClearinghouseGateway.SettleAchAsync · AchClearinghouseGuard jittered retry · circuit breaker FailureRatio 0.5 · 2s per-attempt timeout"]
         SIM["SimulatedClearinghouseGateway · deterministic fallback when Clearinghouse:BaseUrl is unset · rejects NPIs starting with 999"]
-        OBX["Transactional outbox · ClaimFundsReserved.v1 / ClaimSettled.v1 / ClaimCompensated.v1 · leased relay with fencing tokens"]
-        DDL["Reference only · sql/001_init_ledger_and_outbox.sql · PayerAccounts · ClaimPaymentSagas · OutboxMessages · usp_ReserveClaimFundsWithOutbox · never executed at runtime"]
+        OBX["Transactional outbox · ClaimFundsReserved.v1 / ClaimSettled.v1 / ClaimCompensated.v1 · TenantId in payload · leased relay with fencing tokens"]
+        DDL["Reference only · sql/001_init_ledger_and_outbox.sql · TenantId composite keys · PayerAccounts · ClaimPaymentSagas · OutboxMessages · optional RLS · never executed at runtime"]
         S1 --> S1A
         S1 --> S1B
         S1 --> S1C
@@ -246,7 +268,7 @@ flowchart TD
     classDef ref fill:#f6f8fa,stroke:#8c959f,color:#1f2328
 
     class UI,KEY client
-    class RATE,SETTLE,BATCH,ING,CHAN,WORKER,ACC,POISON ingress
+    class TENANT,RATE,SETTLE,BATCH,ING,CHAN,WORKER,ACC,POISON ingress
     class COALESCE,S1,S1A,S1B,S1C,S1D,S2,S3,OBX saga
     class OK ok
     class CONFLICT,BUSY,UNAVAILABLE err
@@ -255,17 +277,17 @@ flowchart TD
 
 > Diagram reflects the runnable template: in-memory ledger and outbox, `SimulatedClearinghouseGateway` as the default ACH path (the HTTP gateway is used only when `Clearinghouse:BaseUrl` is configured), a leased/fenced outbox relay, and poison-frame quarantine. `sql/001_init_ledger_and_outbox.sql` is reference DDL only.
 
-* **Non-Blocking Batch Ingestion (`ClaimStreamIngestor.cs`):** Streams raw NDJSON claim batches through `System.IO.Pipelines` (default `64 KB` / `32 KB` watermarks) into a bounded `Channel<T>` (`10,000`, `FullMode.Wait`). `Utf8JsonReader` parses directly over the `ReadOnlySequence<byte>`: GUIDs and decimals never materialize as strings, while the provider NPI is materialized once per frame. Malformed frames are quarantined and counted (`rejected`) instead of failing the batch, and a final record without a trailing newline is still flushed.
-* **Saga Orchestration & Transactional Outbox (`ClaimPaymentSagaOrchestrator.cs` & `001_init_ledger_and_outbox.sql`):**
+* **Non-Blocking Batch Ingestion (`Features/IngestClaimBatch/ClaimStreamIngestor.cs`):** Streams raw NDJSON claim batches through `System.IO.Pipelines` (default `64 KB` / `32 KB` watermarks) into a bounded `Channel<T>` (`10,000`, `FullMode.Wait`). The resolved tenant is stamped onto every frame; request bodies cannot choose a tenant. `Utf8JsonReader` parses directly over the `ReadOnlySequence<byte>`: GUIDs and decimals never materialize as strings, while the provider NPI is materialized once per frame. Malformed frames are quarantined and counted (`rejected`) instead of failing the batch, and a final record without a trailing newline is still flushed.
+* **Saga Orchestration & Transactional Outbox (`Features/SettleClaim/SettleClaimHandler.cs` & `001_init_ledger_and_outbox.sql`):**
   * Avoids cross-service 2PC locks by committing a **semantic lock** (`AvailableBalance` $\rightarrow$ `ReservedBalance`) and writing the `ClaimFundsReserved.v1` event to `dbo.OutboxMessages` inside a single local ACID transaction.
-  * Uses client-generated `ClaimId` idempotency keys for safe network retries.
+  * Uses client-generated `ClaimId` idempotency keys scoped by `TenantId` for safe network retries; the same `ClaimId` in another tenant is a distinct workflow.
   * Automatically executes `CompensateReservationAsync` to restore payer liquidity if compliance guardrails or external ACH clearinghouse settlement fail.
-* **Deterministic AI & Policy Guardrails (`PaymentComplianceGuardrail.cs`):** Enforces strict financial ceilings (`$250,000` automated limit) and 10-digit NPI validation after reservation, so a violation triggers compensation rather than an early reject.
-* **Transactional Outbox Relay (`src/Payments.Api/Outbox/`):** Every state transition writes `ClaimFundsReserved.v1`, `ClaimSettled.v1` or `ClaimCompensated.v1` to an in-memory outbox. `OutboxRelayWorker` claims a batch under a 30-second lease and completes it with a fencing token, so a worker that stalls past its lease cannot overwrite a row another replica reclaimed. `GET /api/demo/outbox` exposes the rows in Development.
-* **Read Model & Real Tracing (`Program.cs`, `ActivityListenerHostedService.cs`):** `GET /api/payers/{id}/balance` and `GET /api/sagas/{id}` expose ledger state. An `ActivityListener` makes the `ActivitySource`s real, so the returned `traceId` is a server-generated W3C id rather than the client's echoed value.
-* **Status-Driven Reconciliation (`SagaReconciliationWorker.cs`, `ClaimPaymentSagaOrchestrator.cs`):** A periodic worker scans stale `Reserved` sagas and queries clearinghouse settlement status. Confirmed `Settled` converges the saga to settled locally (no second ACH call) and emits the outbox event; confirmed `Failed/NotFound` compensates and emits the outbox event; `Pending/Unknown` or lookup errors are a conservative no-op (never age-only compensation). Development demo endpoints (`/api/demo/simulate-stuck-reservation`, `/api/demo/reconciliation/run`) make the flow deterministic.
+* **Deterministic AI & Policy Guardrails (`Features/SettleClaim/ClaimCompliancePolicy.cs`):** Enforces strict financial ceilings (`$250,000` automated limit) and 10-digit NPI validation after reservation, so a violation triggers compensation rather than an early reject.
+* **Transactional Outbox Relay (`src/Payments.Api/Shared/Outbox/`):** Every state transition writes `ClaimFundsReserved.v1`, `ClaimSettled.v1` or `ClaimCompensated.v1` to an in-memory outbox with `TenantId` in both the envelope and payload. `OutboxRelayWorker` claims a batch under a 30-second lease and completes it with a fencing token, so a worker that stalls past its lease cannot overwrite a row another replica reclaimed. `GET /api/demo/outbox` exposes the rows in Development.
+* **Read Model & Real Tracing (`Features/GetPayerBalance/`, `Features/GetSagaStatus/`, `Shared/Observability/`):** `GET /api/payers/{id}/balance` and `GET /api/sagas/{id}` expose only the resolved tenant's ledger state. An `ActivityListener` makes the `ActivitySource`s real, so the returned `traceId` is a server-generated W3C id rather than the client's echoed value.
+* **Status-Driven Reconciliation (`Features/ReconcileStuckSagas/`, `Features/SettleClaim/`):** A periodic worker scans stale `Reserved` sagas round-robin across tenants and queries clearinghouse settlement status. Confirmed `Settled` converges the saga to settled locally (no second ACH call) and emits the outbox event; confirmed `Failed/NotFound` compensates and emits the outbox event; `Pending/Unknown` or lookup errors are a conservative no-op (never age-only compensation). Development demo endpoints (`/api/demo/simulate-stuck-reservation`, `/api/demo/reconciliation/run`) make the flow deterministic.
 * **Frontend Idempotency (`claim-settlement.component.ts`):** Uses RxJS `exhaustMap` and Angular Signals to drop duplicate clicks while a Saga is in flight, rotating a client-side UUID `claimId` upon settlement.
-* **Anti-Thundering-Herd Resilience (`Program.cs`, `AchResiliencePipeline.cs`, `ClaimPaymentSagaOrchestrator.cs`):** A `PaymentIngressPolicy` token bucket, partitioned per client, (`QueueLimit = 0`) sheds overload with `429 Too Many Requests`, a `problem+json` body and a cryptographically jittered `Retry-After` (1–5 s); the ACH client is wrapped in `AchClearinghouseGuard` (decorrelated-jitter exponential retries, `FailureRatio = 0.5` circuit breaker, 2 s per-attempt timeout); and concurrent retries for one `ClaimId` are coalesced single-flight, so 50 duplicate posts produce exactly one clearinghouse call.
+* **Anti-Thundering-Herd Resilience (`Program.cs`, `Shared/Tenancy/`, `Shared/Clearinghouse/`, `Features/SettleClaim/`):** A `PaymentIngressPolicy` token bucket partitioned by `TenantId` (`QueueLimit = 0`) sheds overload with `429 Too Many Requests`, a `problem+json` body and a cryptographically jittered `Retry-After` (1–5 s); the ACH client is wrapped in `AchClearinghouseGuard` (decorrelated-jitter exponential retries, `FailureRatio = 0.5` circuit breaker, 2 s per-attempt timeout); and concurrent retries for one `(TenantId, ClaimId)` are coalesced single-flight, so 50 duplicate posts produce exactly one clearinghouse call.
 * **Supply-Chain & Blast-Radius Gates (`Directory.Build.props`, `Directory.Packages.props`, `sql/001_init_ledger_and_outbox.sql`, `frontend/src/index.html`):** Central package management with committed `packages.lock.json` files and `--locked-mode` restores; `latest-recommended` analyzers plus pinned private `SecurityCodeScan` / `SonarAnalyzer` with warnings-as-errors; least-privilege SQL RBAC (`GRANT EXECUTE` only, `DENY` direct table access); and a strict CSP meta tag that blocks third-party scripts and unauthorized data exfiltration.
 
 > **Reference Template Boundary:** `Payments.Api` is framework-first rather than dependency-free: the single runtime NuGet dependency is `Microsoft.Extensions.Http.Resilience` (ACH egress), while the ledger, outbox and clearinghouse simulator remain in-process so the runnable API needs no database or external service. Reference T-SQL DDL (`sql/001_init_ledger_and_outbox.sql`) is provided for production wiring. See [Section 4 of `docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md#4-template-scope-vs-production-hardening-roadmap) and [`docs/ROADMAP.md`](docs/ROADMAP.md) for the remaining hardening roadmap (SQL-backed outbox relay with `UPDLOCK/READPAST` leasing, durable poison-frame store, and `Testcontainers.MsSql` / OpenTelemetry OTLP integration).
@@ -279,7 +301,7 @@ flowchart TD
 | **Locking & Contention** | Enlists every resource manager; locks are held network-wide until the coordinator commits or aborts, so one slow participant blocks unrelated claims. | Single local T-SQL transaction applying the semantic lock `AvailableBalance` → `ReservedBalance`; no lock survives the commit. |
 | **Event Atomicity** | No guarantee that the commit and the downstream event publish both succeed; a crash between them silently loses the event. | `ClaimFundsReserved.v1` is written to the outbox in the **same** local commit as the balance mutation. The runnable demo uses `InMemoryOutboxStore`; `sql/001_init_ledger_and_outbox.sql` shows the equivalent single-transaction `dbo.OutboxMessages` write. |
 | **Failure & Rollback** | Abort requires every participant to be reachable and to honor the prepared vote; heuristic outcomes leave balances stranded. | `CompensateReservationAsync` restores reserved funds on any post-reservation failure and returns `409 Conflict` with liquidity fully restored (or `503 Service Unavailable` when the ACH circuit is open). A status-driven reconciliation worker also converges stale `Reserved` sagas using confirmed clearinghouse status (never age-only compensation). |
-| **Retry Safety** | Retry semantics are coordinator-defined; duplicate commits after a timeout are a real double-charge risk. | Client-generated `ClaimId` idempotency keys make replays safe, single-flight coalescing collapses concurrent duplicates, and the Angular `exhaustMap` guard suppresses duplicate in-flight clicks. |
+| **Retry Safety** | Retry semantics are coordinator-defined; duplicate commits after a timeout are a real double-charge risk. | Client-generated `ClaimId` idempotency keys are scoped by `TenantId`; single-flight coalescing collapses concurrent duplicates within a tenant, and the Angular `exhaustMap` guard suppresses duplicate in-flight clicks. |
 
 > **Why not decouple ACH behind an acceptance queue?** The outbox makes event publication atomic with
 > the balance change; it does not queue the disbursement itself. Settlement stays on the request path
@@ -295,9 +317,9 @@ flowchart TD
 
 Replacing synchronous 2PC calls with a Transactional Outbox eliminates **temporal coupling**, but downstream consumers remain bound by **semantic and behavioral contracts**:
 
-* **Workflow Ordering (`Reserved` $\neq$ `Compliant`):** In `ClaimPaymentSagaOrchestrator`, the reservation step (the reference `usp_ReserveClaimFundsWithOutbox` proc, or `InMemoryPaymentLedgerStore` at runtime) records the `ClaimFundsReserved.v1` outbox event *before* `PaymentComplianceGuardrail` and the ACH gateway execute. Downstream consumers subscribing to `ClaimFundsReserved.v1` must treat it strictly as a **provisional liquidity lock**, not an authorized disbursement.
+* **Workflow Ordering (`Reserved` $\neq$ `Compliant`):** In `SettleClaimHandler`, the reservation step (the reference `usp_ReserveClaimFundsWithOutbox` proc, or `InMemoryPaymentLedgerStore` at runtime) records the `ClaimFundsReserved.v1` outbox event *before* `ClaimCompliancePolicy` and the ACH gateway execute. Downstream consumers subscribing to `ClaimFundsReserved.v1` must treat it strictly as a **provisional liquidity lock**, not an authorized disbursement.
 * **Compensation & Rejection Semantics (`state: 3`):** Any post-reservation failure (guardrail violation or ACH rejection) triggers `CompensateReservationAsync` and returns `409 Conflict` with `state: 3` (`Compensated`). A tripped ACH circuit breaker also compensates, but returns `503 Service Unavailable` with `isTransient: true` so clients back off instead of treating it as a business rejection. Immediate pre-lock rejections (such as insufficient payer liquidity) also return `409 Conflict` with `state: 3` and a zeroed `SagaId` so HTTP clients have a uniform error contract. Error bodies are RFC 7807 `application/problem+json` documents that keep `state`, `failureReason`, `isTransient` and `sagaId` at the top level and also embed the full record under `saga`.
-* **Idempotency Replay Scope:** `ClaimId` idempotency prevents double-reserving `AvailableBalance` in the ledger, while leaving the client key intact on `409 Conflict` for safe operator retries.
+* **Idempotency Replay Scope:** `(TenantId, ClaimId)` idempotency prevents double-reserving `AvailableBalance` in the ledger, while leaving the client key intact on `409 Conflict` for safe operator retries.
 
 ---
 
@@ -346,14 +368,14 @@ dotnet test HealthcarePayments.sln --configuration Release --no-build --verbosit
 # 4. Run the Minimal API locally (Development seeds payer liquidity)
 dotnet run --project src/Payments.Api/Payments.Api.csproj
 
-# 5. Or run the scripted end-to-end demo: 200, 409, replay, poison frame, 429 burst
+# 5. Or run the scripted end-to-end demo: 200, 409, replay, poison frame, 429 burst (all tenant-scoped)
 scripts/demo.sh
 ```
 
-`scripts/demo.sh` starts the API if it is not already running, waits on `/health`, seeds the
-ledger, and prints the outcome of each scenario. Read-model endpoints (`GET /api/payers/{id}/balance`
-and `GET /api/sagas/{id}`) are always available; `POST /api/demo/seed` and `GET /api/demo/outbox`
-are Development-only.
+`scripts/demo.sh` starts the API if it is not already running, waits on the tenant-agnostic `/health`,
+seeds the demo tenant's ledger, and prints the outcome of each scenario. Read-model endpoints
+(`GET /api/payers/{id}/balance` and `GET /api/sagas/{id}`) require tenant context; `POST /api/demo/seed`
+and `GET /api/demo/outbox` are Development-only and return only the resolved tenant's data.
 
 ---
 
@@ -363,7 +385,7 @@ To meet enterprise banking standards for AI-assisted development (`OpenCode` / `
 
 | Control Layer | Enforced In | Mechanism & Blast-Radius Defense |
 | :--- | :--- | :--- |
-| **Dual-Control ("Four-Eyes" Principle)** | `.github/CODEOWNERS` & `AGENTS.md` | Requires independent sign-off from the owner listed in `.github/CODEOWNERS` on high-blast-radius paths (`/sql/`, `/Guardrails/`, `/.github/workflows/`, `Directory.*.props`, `packages.lock.json`). Prevents an AI agent or single contributor from weakening the `$250k` settlement cap or 10-digit NPI invariant. |
+| **Dual-Control ("Four-Eyes" Principle)** | `.github/CODEOWNERS` & `AGENTS.md` | Requires independent sign-off from the owner listed in `.github/CODEOWNERS` on high-blast-radius paths (`/sql/`, `/src/Payments.Api/Features/SettleClaim/ClaimCompliancePolicy.cs`, `/.github/workflows/`, `Directory.*.props`, `packages.lock.json`). Prevents an AI agent or single contributor from weakening the `$250k` settlement cap or 10-digit NPI invariant. |
 | **Deterministic Lockfile Integrity** | `Directory.Packages.props` & `ci-cd.yml` | Central Package Management (`ManagePackageVersionsCentrally`) with transitive pinning and SHA-512 `packages.lock.json` verification (`dotnet restore --locked-mode` and `npm ci`). Any unapproved or tampered dependency fails CI immediately. |
 | **Compile-Time Security & Bug Gates** | `Directory.Build.props` & `ci-cd.yml` | Enforces `<TreatWarningsAsErrors>true</TreatWarningsAsErrors>` (`-warnaserror`), `latest-recommended` .NET analyzers, `SonarAnalyzer.CSharp`, and `SecurityCodeScan.VS2019` (`PrivateAssets="all"`). AI-generated code cannot pass `dotnet build` with lingering warnings or weak-crypto/injection findings (`SCS0005`, etc.). |
 | **Minimal Runtime Footprint & CSP** | `Payments.Api.csproj` & `frontend/src/index.html` | Ships only a single runtime NuGet dependency (`Microsoft.Extensions.Http.Resilience`) and enforces a strict browser Content Security Policy (`connect-src 'self'`) to block compromised frontend packages from exfiltrating payment payloads. |

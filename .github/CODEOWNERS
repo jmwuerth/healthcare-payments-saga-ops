@@ -4,7 +4,7 @@
 # Require Principal/Lead Engineer + AppSec sign-off on guardrails, CI/CD, SQL ledger schemas,
 # and the supply-chain surface (build props, central package versions, locked restores)
 /AGENTS.md @jmwuerth
-/src/Payments.Api/Guardrails/ @jmwuerth
+/src/Payments.Api/Features/SettleClaim/ClaimCompliancePolicy.cs @jmwuerth
 /.github/workflows/ @jmwuerth
 /sql/ @jmwuerth
 /Directory.Build.props @jmwuerth

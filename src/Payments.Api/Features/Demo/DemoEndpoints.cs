@@ -1,0 +1,131 @@
+using System.Text.Json;
+using Payments.Api.Clearinghouse;
+using Payments.Api.Features.ReconcileStuckSagas;
+using Payments.Api.Features.SettleClaim;
+using Payments.Api.Ledger;
+using Payments.Api.Outbox;
+using Payments.Api.Tenancy;
+
+namespace Payments.Api.Features.Demo;
+
+public static class DemoEndpoints
+{
+    public static IEndpointRouteBuilder MapDemoEndpoints(this IEndpointRouteBuilder endpoints)
+    {
+        // Development affordances: top up liquidity and inspect the outbox without a database.
+        endpoints.MapPost("/api/demo/seed", (
+            InMemoryPaymentLedgerStore ledger,
+            IConfiguration configuration,
+            ITenantContextAccessor tenantAccessor) =>
+        {
+            var tenant = tenantAccessor.Current;
+            if (tenant is null) return Results.BadRequest(new { error = "Tenant context missing." });
+
+            DemoDataSeeder.Seed(ledger, configuration, tenant.TenantId);
+            return Results.Ok(new
+            {
+                tenantId = tenant.TenantId,
+                payerId = DemoDataSeeder.PrimaryPayerId,
+                availableBalance = ledger.GetBalance(tenant.TenantId, DemoDataSeeder.PrimaryPayerId)
+            });
+        });
+
+        endpoints.MapGet("/api/demo/outbox", (
+            InMemoryOutboxStore outbox,
+            ITenantContextAccessor tenantAccessor) =>
+        {
+            var tenant = tenantAccessor.Current;
+            if (tenant is null) return Results.BadRequest(new { error = "Tenant context missing." });
+
+            return Results.Ok(outbox.Snapshot(tenant.TenantId));
+        });
+
+        // Deterministic reconciliation demo: create a stuck Reserved saga, then reconcile once.
+        endpoints.MapPost("/api/demo/simulate-stuck-reservation", async Task<IResult> (
+            StuckReservationRequest? request,
+            InMemoryPaymentLedgerStore ledger,
+            SimulatedClearinghouseGateway simulator,
+            IOutboxStore outbox,
+            ITenantContextAccessor tenantAccessor,
+            CancellationToken ct) =>
+        {
+            var tenant = tenantAccessor.Current;
+            if (tenant is null) return Results.BadRequest(new { error = "Tenant context missing." });
+
+            Guid claimId = request?.ClaimId ?? Guid.NewGuid();
+            Guid payerId = request?.PayerId ?? DemoDataSeeder.PrimaryPayerId;
+            decimal amount = request?.Amount ?? 250m;
+            string providerNpi = request?.ProviderNpi ?? "1234567890";
+            string traceId = request?.TraceId ?? "demo-stuck";
+            int ageSeconds = request?.AgeSeconds ?? 180;
+            var status = Enum.TryParse<ClearinghouseSettlementStatus>(request?.ClearinghouseStatus, ignoreCase: true, out var parsed)
+                ? parsed
+                : ClearinghouseSettlementStatus.NotFound;
+
+            var created = ledger.TryCreateStuckReservedSagaForDemo(
+                tenant.TenantId,
+                claimId,
+                payerId,
+                providerNpi,
+                amount,
+                traceId,
+                DateTimeOffset.UtcNow.AddSeconds(-Math.Abs(ageSeconds)));
+
+            if (created is null)
+            {
+                return Results.Conflict(new { error = "Could not create stuck reservation (duplicate claimId or insufficient liquidity)." });
+            }
+
+            simulator.SetStatus(tenant.TenantId, created.Value.Record.SagaId, claimId, status);
+            await outbox.EnqueueAsync(
+                tenant.TenantId,
+                claimId,
+                SettleClaimHandler.FundsReservedEvent,
+                JsonSerializer.Serialize(new
+                {
+                    tenantId = tenant.TenantId,
+                    sagaId = created.Value.Record.SagaId,
+                    claimId,
+                    payerId,
+                    amount,
+                    state = (int)SagaState.Reserved,
+                    failureReason = (string?)null
+                }),
+                traceId,
+                ct);
+
+            return Results.Ok(new
+            {
+                tenantId = tenant.TenantId,
+                created.Value.Record.SagaId,
+                created.Value.Record.ClaimId,
+                payerId,
+                availableBalance = ledger.GetBalance(tenant.TenantId, payerId),
+                clearinghouseStatus = status.ToString(),
+                note = "Reserved saga created without ACH settlement. Run /api/demo/reconciliation/run to apply status-driven reconciliation."
+            });
+        });
+
+        endpoints.MapPost("/api/demo/reconciliation/run", async (
+            SagaReconciliationWorker worker,
+            CancellationToken ct) =>
+        {
+            ReconciliationBatchResult result = await worker.ReconcileOnceAsync(ct);
+            return Results.Ok(result);
+        });
+
+        return endpoints;
+    }
+
+    // S3903: demo-only binding record kept next to the routes that use it.
+#pragma warning disable S3903
+    internal sealed record StuckReservationRequest(
+        Guid? ClaimId,
+        Guid? PayerId,
+        decimal? Amount,
+        string? ProviderNpi,
+        string? TraceId,
+        int? AgeSeconds,
+        string? ClearinghouseStatus);
+#pragma warning restore S3903
+}
