@@ -118,6 +118,13 @@ available balance: {"payerId":"11111111-1111-1111-1111-111111111111","availableB
 Done.
 ```
 
+#### Explanation of the output from the demo
+
+- **Tenant Isolation & Liquidity (Steps 0–2):** Seeded `5,000,000`, settled `12,500` (`4,987,500` remaining), and replayed the exact same `ClaimId` with zero double-debit.
+- **RFC 7807 Compensation (Step 3):** Rejected the `999` NPI with `HTTP 409` (`type: "https://httpstatuses.io/409"`, `state: 3`, `tenantId` included) and restored the `250` balance back to `4,987,500`.
+- **Batch Quarantine & Rate Limiting (Steps 4–5):** Quarantined the malformed NDJSON line (`queued: 1, rejected: 1`) and handled the 150-request burst cleanly (`124` `HTTP 200`s, `26` `HTTP 429`s).
+- **Reconciliation & Outbox Relay (Steps 6–7):** Reconciled the stuck `Reserved` saga to `Compensated` (`state: 3`), restored its balance, and relayed all `10/10` outbox events.
+
 A financial-engineering reference implementation and GitHub Repository Template built with **.NET 10 (C#)**, **T-SQL**, and **Angular**. It is deliberately self-contained: the runnable demo needs no database, broker, or container runtime.
 
 This repository demonstrates two core pillars required for high-throughput financial and healthcare payment systems:
