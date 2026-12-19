@@ -3,10 +3,10 @@ using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Text.Json;
 using Payments.Api.Clearinghouse;
+using Payments.Api.Features.IngestClaimBatch;
 using Payments.Api.Features.SettleClaim;
 using Payments.Api.Ledger;
 using Payments.Api.Outbox;
-using Payments.Api.Features.IngestClaimBatch;
 using Polly.CircuitBreaker;
 
 namespace Payments.Api.Features.SettleClaim;

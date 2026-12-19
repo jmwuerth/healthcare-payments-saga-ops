@@ -2,11 +2,11 @@
 using System.Text;
 using System.Threading.Channels;
 using Microsoft.Extensions.Logging.Abstractions;
-using Payments.Api.Outbox;
-using Payments.Api.Features.IngestClaimBatch;
-using Payments.Api.Ledger;
-using Payments.Api.Features.SettleClaim;
 using Payments.Api.Clearinghouse;
+using Payments.Api.Features.IngestClaimBatch;
+using Payments.Api.Features.SettleClaim;
+using Payments.Api.Ledger;
+using Payments.Api.Outbox;
 using Xunit;
 
 namespace Payments.Tests;

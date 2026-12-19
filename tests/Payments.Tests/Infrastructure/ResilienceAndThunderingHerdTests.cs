@@ -9,10 +9,10 @@ using Payments.Api.Clearinghouse;
 using Payments.Api.Features.Demo;
 using Payments.Api.Features.IngestClaimBatch;
 using Payments.Api.Features.ReconcileStuckSagas;
+using Payments.Api.Features.SettleClaim;
+using Payments.Api.Ledger;
 using Payments.Api.Observability;
 using Payments.Api.Outbox;
-using Payments.Api.Ledger;
-using Payments.Api.Features.SettleClaim;
 using Xunit;
 
 namespace Payments.Tests;
