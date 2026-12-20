@@ -185,6 +185,7 @@ Done.
 - **Batch Quarantine & Rate Limiting (Steps 4–5):** Quarantined the malformed NDJSON line (`queued: 1, rejected: 1`) and handled the 150-request burst cleanly (`120` `HTTP 200`s, `30` `HTTP 429`s).
 - **Reconciliation & Outbox Relay (Steps 6–7):** Reconciled the stuck `Reserved` saga to `Compensated` (`state: 3`), restored its balance, and relayed all `10/10` outbox events.
 - **Multi-Tenant Isolation (Step 8):** Seeded Tenant B (`22222222-...`) with `5,000,000` for the same `PayerId` without changing Tenant A, settled the exact same `ClaimId` as an independent Tenant B saga (Tenant B debited, Tenant A unchanged), then proved cross-tenant saga read returns `HTTP 404` and a missing `X-Tenant-Id` returns `HTTP 400`.
+- **Edge Security Headers & Demo-Route Blocking (Edge Checks):** When running through the NGINX edge (`http://localhost:8088`), verifies that hardened response headers (`X-Content-Type-Options`, `X-Frame-Options`, `Referrer-Policy`, and `Content-Security-Policy`) are present on every response, and confirms `/api/demo/*` routes are blocked with `HTTP 404` when `NGINX_PRODUCTION_MODE=1` is enabled.
 
 ## Tenant context & API contract
 
