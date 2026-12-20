@@ -25,11 +25,13 @@ COPY frontend/ ./
 RUN npx ng build --configuration production
 
 # ---- runtime (chiseled, non-root) ----
-FROM mcr.microsoft.com/dotnet/aspnet:10.0-noble-chiseled AS runtime
+# chiseled-extra includes ICU/globalization data required by Microsoft.Data.SqlClient.
+FROM mcr.microsoft.com/dotnet/aspnet:10.0-noble-chiseled-extra AS runtime
 WORKDIR /app
 ENV ASPNETCORE_URLS=http://+:8080 \
     ASPNETCORE_ENVIRONMENT=Production \
-    DOTNET_EnableDiagnostics=0
+    DOTNET_EnableDiagnostics=0 \
+    DOTNET_SYSTEM_GLOBALIZATION_INVARIANT=false
 COPY --from=build-api /app/publish .
 # Static Angular assets are served by NGINX in docker-compose.demo.yml; included here
 # as well so the image can serve the SPA directly if needed.
