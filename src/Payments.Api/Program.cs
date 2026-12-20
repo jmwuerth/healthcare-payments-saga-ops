@@ -38,8 +38,24 @@ builder.Services.AddSingleton(TimeProvider.System);
 builder.Services.AddHttpContextAccessor();
 builder.Services.AddSingleton<ITenantContextAccessor, HttpTenantContextAccessor>();
 builder.Services.AddSingleton<ClaimStreamIngestor>();
-builder.Services.AddSingleton<InMemoryPaymentLedgerStore>();
-builder.Services.AddSingleton<IPaymentLedgerStore>(sp => sp.GetRequiredService<InMemoryPaymentLedgerStore>());
+var useInMemory = builder.Configuration.GetValue<bool>("Persistence:UseInMemory");
+var sqlConnectionString = builder.Configuration.GetConnectionString("PaymentsSql");
+bool useSql = !useInMemory && !string.IsNullOrWhiteSpace(sqlConnectionString);
+
+if (useSql)
+{
+    builder.Services.AddSingleton(new SqlConnectionFactory(sqlConnectionString!));
+    builder.Services.AddSingleton<IPaymentLedgerStore, SqlPaymentLedgerStore>();
+    builder.Services.AddSingleton<IOutboxStore, SqlOutboxStore>();
+}
+else
+{
+    builder.Services.AddSingleton<InMemoryPaymentLedgerStore>();
+    builder.Services.AddSingleton<IPaymentLedgerStore>(sp => sp.GetRequiredService<InMemoryPaymentLedgerStore>());
+    builder.Services.AddSingleton<InMemoryOutboxStore>();
+    builder.Services.AddSingleton<IOutboxStore>(sp => sp.GetRequiredService<InMemoryOutboxStore>());
+}
+
 builder.Services.AddSingleton<SimulatedClearinghouseGateway>();
 
 // ACH egress: jittered exponential retries, circuit breaker and a 2s per-attempt timeout.
@@ -50,9 +66,6 @@ builder.Services
         client.Timeout = Timeout.InfiniteTimeSpan; // per-attempt timeout is owned by the resilience pipeline
     })
     .AddResilienceHandler("AchClearinghouseGuard", AchResiliencePipeline.Configure);
-
-builder.Services.AddSingleton<InMemoryOutboxStore>();
-builder.Services.AddSingleton<IOutboxStore>(sp => sp.GetRequiredService<InMemoryOutboxStore>());
 builder.Services.AddSingleton<SettleClaimHandler>();
 builder.Services.AddHostedService<ClaimBatchConsumerWorker>();
 builder.Services.AddHostedService<OutboxRelayWorker>();

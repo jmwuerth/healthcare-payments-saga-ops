@@ -7,9 +7,9 @@
 # override the image, e.g.:
 #   SQL_IMAGE=mcr.microsoft.com/azure-sql-edge:latest docker compose -f docker-compose.demo.yml up --build -d
 #
-# This PR does NOT wire the API to SQL: the API still uses InMemoryPaymentLedgerStore /
-# InMemoryOutboxStore (Section 9.2 of REPORT.md is a follow-up). The SQL service and init
-# job exist so the reference schema can be applied and inspected locally.
+# The API uses SQL Server persistence (SqlPaymentLedgerStore / SqlOutboxStore) when
+# ConnectionStrings__PaymentsSql is configured (wired below). When no SQL connection string is
+# configured it falls back to the in-memory stores for local dev / unit tests.
 
 services:
   sql:
@@ -58,10 +58,13 @@ services:
         done
         /opt/mssql-tools18/bin/sqlcmd -S sql,1433 -U sa -P "$$MSSQL_SA_PASSWORD" -C -b -Q "IF DB_ID('Payments') IS NULL CREATE DATABASE Payments;"
         /opt/mssql-tools18/bin/sqlcmd -S sql,1433 -U sa -P "$$MSSQL_SA_PASSWORD" -C -b -d Payments -i /sql/001_init_ledger_and_outbox.sql
+        /opt/mssql-tools18/bin/sqlcmd -S sql,1433 -U sa -P "$$MSSQL_SA_PASSWORD" -C -b -d Payments -i /sql/002_outbox_leasing_and_saga_metadata.sql
     restart: "no"
     networks: [edge-net]
 
-  # In-memory demo API (Development profile so /api/demo/* and seeding stay available).
+  # Demo API (Development). When a SQL connection string is configured the API uses
+  # SqlPaymentLedgerStore/SqlOutboxStore (multi-tenant, idempotent, fenced outbox). When omitted
+  # it falls back to the in-memory stores for a zero-dependency inner loop.
   payments-api:
     build:
       context: .
@@ -72,6 +75,7 @@ services:
       ASPNETCORE_ENVIRONMENT: Development
       ASPNETCORE_URLS: http://+:8080
       Edge__TrustedProxyCidr: ${EDGE_TRUSTED_PROXY_CIDR:-172.28.0.0/16}
+      ConnectionStrings__PaymentsSql: "Server=sql,1433;Database=Payments;User ID=sa;Password=${MSSQL_SA_PASSWORD};TrustServerCertificate=True;Encrypt=True"
     expose:
       - "8080"
     depends_on:

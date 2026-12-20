@@ -4,7 +4,7 @@
 
 ## TL;DR
 
-- **What it is:** A .NET 10 (C#) + Angular reference implementation for healthcare claim-payment settlement with two explicit runtime modes: a **local in-memory dev mode** (no database, broker, or container runtime) and a **containerized demo** (chiseled `Payments.Api` behind an NGINX edge proxy, with a SQL Server container for the reference schema). SQL-backed persistence is a documented follow-up, not wired in this PR.
+- **What it is:** A .NET 10 (C#) + Angular reference implementation for healthcare claim-payment settlement with two explicit runtime modes: a **local in-memory dev mode** (no database, broker, or container runtime) and a **containerized demo** (chiseled `Payments.Api` behind an NGINX edge proxy, with a SQL Server container for the reference schema). When `ConnectionStrings:PaymentsSql` is configured the API uses SQL Server persistence (`SqlPaymentLedgerStore` / `SqlOutboxStore`); when it is not configured it defaults to the in-memory stores.
 - **Core patterns:** Saga orchestration with compensating refunds (instead of 2PC); tenant-scoped idempotency keyed by `(TenantId, ClaimId)` (client `ClaimId` rotated on successful **200 OK**, preserved on **409 Conflict** for safe retries; server correlates work via **Saga ID**, requests via **Trace ID**) with single-flight coalescing; and non-blocking NDJSON ingestion using `System.IO.Pipelines` into a bounded `Channel<T>` (backpressure/poison-frame quarantine). The Angular demo uses `exhaustMap` so rapid clicks send one in-flight `POST /api/claims/settle` (visible in DevTools Network), showing key rotation vs preserved-key retries.
 - **Safety & resilience:** Post-reservation compliance/ACH checks that compensate on failure; RFC 7807 `problem+json` outcomes (`400` missing/invalid tenant, `409` business/compensation, `503` transient circuit-open); tenant-partitioned token-bucket admission control with jittered `429 Retry-After`.
 - **Stuck-saga reconciliation:** A periodic background worker scans stale `Reserved` sagas round-robin across tenants, queries clearinghouse settlement status, and converges state only on confirmed outcomes (mark `Settled` on confirmed settlement; compensate on confirmed not-found/failed). Unknown/pending lookups are a conservative no-op fallback (never age-only compensation, never a second ACH settlement).
@@ -68,7 +68,7 @@ docker compose -f docker-compose.demo.yml exec sql /opt/mssql-tools18/bin/sqlcmd
 BASE_URL=http://localhost:8088 DEMO_ENDPOINTS_ENABLED=true scripts/demo.sh --no-start
 ```
 
-The manual `sqlcmd` steps above are optional: `docker-compose.demo.yml` also includes a one-shot `sql-init` job that applies the same script automatically on first start. The SQL service is present for the reference schema and future persistence work; **this PR still runs the API with `InMemoryPaymentLedgerStore` and `InMemoryOutboxStore`** (Section 9.2 of the local audit is not implemented). To exercise the production edge profile, start with `NGINX_PRODUCTION_MODE=1` and run with `DEMO_ENDPOINTS_ENABLED=false`; NGINX then returns `404` for `/api/demo/*`.
+The manual `sqlcmd` steps above are optional: `docker-compose.demo.yml` also includes a one-shot `sql-init` job that applies the same script automatically on first start. The SQL service provides the reference schema and runtime persistence. The API selects `SqlPaymentLedgerStore` / `SqlOutboxStore` when `ConnectionStrings:PaymentsSql` is configured (as in `docker-compose.demo.yml`), and falls back to `InMemoryPaymentLedgerStore` / `InMemoryOutboxStore` when no SQL connection string is configured (local dev / unit-test default). To exercise the production edge profile, start with `NGINX_PRODUCTION_MODE=1` and run with `DEMO_ENDPOINTS_ENABLED=false`; NGINX then returns `404` for `/api/demo/*`.
 
 #### Quickest way (local in-memory dev loop, no containers)
 
@@ -211,7 +211,7 @@ A financial-engineering reference implementation and GitHub Repository Template 
 
 **Runtime boundary (explicit):**
 - **Development / local demo mode:** `InMemoryPaymentLedgerStore`, `InMemoryOutboxStore`, and `SimulatedClearinghouseGateway` keep the inner loop self-contained; `/api/demo/*` is mapped only in Development.
-- **Containerized demo mode:** the same API runs in a chiseled .NET 10 container behind an NGINX edge proxy that enforces security headers, body/timeouts, tenant-header forwarding, and `404` for `/api/demo/*` in production profile. A SQL Server container applies the reference schema but is **not** the runtime store in this PR.
+- **Containerized demo mode:** the same API runs in a chiseled .NET 10 container behind an NGINX edge proxy that enforces security headers, body/timeouts, tenant-header forwarding, and `404` for `/api/demo/*` in production profile. The compose stack sets `ConnectionStrings__PaymentsSql`, so the API uses SQL Server persistence (tenant-isolated, idempotent, fenced outbox leasing) against the reference schema; removing that env var falls back to in-memory stores.
 - **Production mode (roadmap):** SQL Server/Azure SQL persistence via `usp_ReserveClaimFundsWithOutbox` and `UPDLOCK, READPAST, ROWLOCK` leasing, validated JWT/OIDC auth with `tid` tenancy, a real clearinghouse with mTLS, distributed rate limiting, and OTLP observability. See [`docs/ROADMAP.md`](docs/ROADMAP.md) and [`docs/ARCHITECTURE.md#4-template-scope-vs-production-hardening-roadmap`](docs/ARCHITECTURE.md#4-template-scope-vs-production-hardening-roadmap).
 
 This repository demonstrates two core pillars required for high-throughput financial and healthcare payment systems:
@@ -266,7 +266,7 @@ NGINX edge (deploy/edge/nginx.conf.template; nginx.http.conf locally)
    v
 Payments.Api (chiseled .NET 10, non-root $APP_UID, ASPNETCORE_URLS=http://+:8080)
    |  ForwardedHeadersOptions trusts only Edge:TrustedProxyCidr, applied before tenant resolution
-   |  InMemoryPaymentLedgerStore / InMemoryOutboxStore (SQL wiring is the next roadmap step)
+   |  SqlPaymentLedgerStore / SqlOutboxStore when SQL configured; in-memory fallback otherwise
    v
 sql container (reference schema only: sql/001_init_ledger_and_outbox.sql)
 ```
