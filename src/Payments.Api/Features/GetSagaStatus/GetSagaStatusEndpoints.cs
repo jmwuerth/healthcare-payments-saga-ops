@@ -8,8 +8,8 @@ public static class GetSagaStatusEndpoints
     public static RouteHandlerBuilder MapGetSagaStatus(this IEndpointRouteBuilder endpoints) =>
         endpoints.MapGet("/api/sagas/{sagaId:guid}", async Task<IResult> (
             Guid sagaId,
-            InMemoryPaymentLedgerStore ledger,
-            ITenantContextAccessor tenantAccessor,
+            [Microsoft.AspNetCore.Mvc.FromServices] IPaymentLedgerStore ledger,
+            [Microsoft.AspNetCore.Mvc.FromServices] ITenantContextAccessor tenantAccessor,
             CancellationToken ct) =>
         {
             var tenant = tenantAccessor.Current;

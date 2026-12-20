@@ -8,8 +8,8 @@ public static class GetPayerBalanceEndpoints
     public static RouteHandlerBuilder MapGetPayerBalance(this IEndpointRouteBuilder endpoints) =>
         endpoints.MapGet("/api/payers/{payerId:guid}/balance", (
             Guid payerId,
-            InMemoryPaymentLedgerStore ledger,
-            ITenantContextAccessor tenantAccessor) =>
+            [Microsoft.AspNetCore.Mvc.FromServices] IPaymentLedgerStore ledger,
+            [Microsoft.AspNetCore.Mvc.FromServices] ITenantContextAccessor tenantAccessor) =>
         {
             var tenant = tenantAccessor.Current;
             if (tenant is null) return Results.BadRequest(new { error = "Tenant context missing." });
