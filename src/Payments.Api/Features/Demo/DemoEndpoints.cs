@@ -14,24 +14,26 @@ public static class DemoEndpoints
     {
         // Development affordances: top up liquidity and inspect the outbox without a database.
         endpoints.MapPost("/api/demo/seed", (
-            InMemoryPaymentLedgerStore ledger,
+            IPaymentLedgerStore ledger,
             IConfiguration configuration,
             ITenantContextAccessor tenantAccessor) =>
         {
             var tenant = tenantAccessor.Current;
             if (tenant is null) return Results.BadRequest(new { error = "Tenant context missing." });
 
-            DemoDataSeeder.Seed(ledger, configuration, tenant.TenantId);
+            Guid tenantId = tenant.TenantId;
+            ledger.SeedPayerBalance(tenantId, DemoDataSeeder.PrimaryPayerId, configuration.GetValue("Demo:PrimaryPayerBalance", DemoDataSeeder.DefaultBalance));
+            ledger.SeedPayerBalance(tenantId, DemoDataSeeder.SecondaryPayerId, configuration.GetValue("Demo:SecondaryPayerBalance", DemoDataSeeder.DefaultBalance));
             return Results.Ok(new
             {
-                tenantId = tenant.TenantId,
+                tenantId,
                 payerId = DemoDataSeeder.PrimaryPayerId,
-                availableBalance = ledger.GetBalance(tenant.TenantId, DemoDataSeeder.PrimaryPayerId)
+                availableBalance = ledger.GetBalance(tenantId, DemoDataSeeder.PrimaryPayerId)
             });
         });
 
         endpoints.MapGet("/api/demo/outbox", (
-            InMemoryOutboxStore outbox,
+            IOutboxStore outbox,
             ITenantContextAccessor tenantAccessor) =>
         {
             var tenant = tenantAccessor.Current;
@@ -43,7 +45,7 @@ public static class DemoEndpoints
         // Deterministic reconciliation demo: create a stuck Reserved saga, then reconcile once.
         endpoints.MapPost("/api/demo/simulate-stuck-reservation", async Task<IResult> (
             StuckReservationRequest? request,
-            InMemoryPaymentLedgerStore ledger,
+            IServiceProvider services,
             SimulatedClearinghouseGateway simulator,
             IOutboxStore outbox,
             ITenantContextAccessor tenantAccessor,
@@ -51,6 +53,12 @@ public static class DemoEndpoints
         {
             var tenant = tenantAccessor.Current;
             if (tenant is null) return Results.BadRequest(new { error = "Tenant context missing." });
+
+            InMemoryPaymentLedgerStore? ledger = services.GetService<InMemoryPaymentLedgerStore>();
+            if (ledger is null)
+            {
+                return Results.Conflict(new { error = "Stuck-reservation demo is only available with the in-memory ledger (no SQL connection string configured)." });
+            }
 
             Guid claimId = request?.ClaimId ?? Guid.NewGuid();
             Guid payerId = request?.PayerId ?? DemoDataSeeder.PrimaryPayerId;

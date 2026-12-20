@@ -15,7 +15,7 @@ using Payments.Api.Observability;
 /// template impossible to demo. Production never runs this: balances come from the ledger database.
 /// </summary>
 public sealed partial class DemoDataSeeder(
-    InMemoryPaymentLedgerStore ledger,
+    IServiceProvider services,
     IConfiguration configuration,
     IHostEnvironment environment,
     ILogger<DemoDataSeeder> logger) : IHostedService
@@ -30,6 +30,9 @@ public sealed partial class DemoDataSeeder(
     {
         if (!environment.IsDevelopment()) return Task.CompletedTask;
         if (!configuration.GetValue("Demo:SeedLedger", true)) return Task.CompletedTask;
+
+        InMemoryPaymentLedgerStore? ledger = services.GetService<InMemoryPaymentLedgerStore>();
+        if (ledger is null) return Task.CompletedTask;
 
         Guid tenantId = configuration.GetValue("Demo:TenantId", DemoTenantId);
         Seed(ledger, configuration, tenantId);

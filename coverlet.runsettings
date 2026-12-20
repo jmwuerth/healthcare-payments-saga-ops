@@ -8,6 +8,9 @@
           <!-- [LoggerMessage] partial methods are source-generated and carry [GeneratedCode];
                counting their unreachable branches would understate real test coverage. -->
           <ExcludeByAttribute>GeneratedCodeAttribute</ExcludeByAttribute>
+          <!-- SQL Server stores require a live SQL instance; exercised by gated integration tests
+               (PAYMENTS_SQL_TEST_CONNECTION_STRING). Excluded from unit-only CI coverage. -->
+          <ExcludeByFile>**/Shared/Ledger/SqlPaymentLedgerStore.cs,**/Shared/Outbox/SqlOutboxStore.cs,**/Shared/Ledger/SqlConnectionFactory.cs</ExcludeByFile>
         </Configuration>
       </DataCollector>
     </DataCollectors>
