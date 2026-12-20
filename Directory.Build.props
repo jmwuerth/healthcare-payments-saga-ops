@@ -2,9 +2,6 @@
 
   <PropertyGroup>
     <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
-    <!-- Transitive SqlClient dependency (System.Security.Cryptography.Pkcs) has no non-vulnerable
-         9.x patch available in this environment; keep restore/build gated while audit is tracked. -->
-    <WarningsNotAsErrors>$(WarningsNotAsErrors);NU1902;NU1903</WarningsNotAsErrors>
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
     <EnableNETAnalyzers>true</EnableNETAnalyzers>
