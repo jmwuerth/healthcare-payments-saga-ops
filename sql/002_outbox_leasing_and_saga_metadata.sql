@@ -35,3 +35,25 @@ BEGIN
         WHERE ProcessedAt IS NULL AND AttemptCount < 5;
 END
 GO
+
+-- Preserve RLS but allow cross-tenant/admin/background operations when no tenant session context
+-- is set (SESSION_CONTEXT is NULL). When a tenant context is set, rows are strictly filtered.
+DROP SECURITY POLICY IF EXISTS Security.TenantFilter;
+GO
+
+CREATE OR ALTER FUNCTION Security.fn_tenantPredicate(@TenantId UNIQUEIDENTIFIER)
+RETURNS TABLE
+WITH SCHEMABINDING
+AS
+RETURN SELECT 1 AS fn_accessResult
+WHERE CAST(SESSION_CONTEXT(N'TenantId') AS UNIQUEIDENTIFIER) IS NULL
+   OR @TenantId = CAST(SESSION_CONTEXT(N'TenantId') AS UNIQUEIDENTIFIER);
+GO
+
+CREATE SECURITY POLICY Security.TenantFilter
+ADD FILTER PREDICATE Security.fn_tenantPredicate(TenantId) ON dbo.PayerAccounts,
+ADD FILTER PREDICATE Security.fn_tenantPredicate(TenantId) ON dbo.ClaimPaymentSagas,
+ADD FILTER PREDICATE Security.fn_tenantPredicate(TenantId) ON dbo.OutboxMessages
+WITH (STATE = ON);
+GO
+
