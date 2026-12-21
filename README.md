@@ -52,7 +52,7 @@
 
 ```bash
 # from the repo root; choose a demo-only SQL Server-compatible value, never a real credential
-export MSSQL_SA_PASSWORD="<demo-only-strong-value>"
+export MSSQL_SA_PASSWORD='DemoStrong!Password123' # single quotes avoid zsh '!' expansion; must include upper, lower, digit, and symbol
 
 docker compose -f docker-compose.demo.yml up --build -d
 
@@ -107,7 +107,7 @@ services:
 Start with both files (the base compose still provides the API/NGINX services and the `MSSQL_SA_PASSWORD`/volume wiring):
 
 ```bash
-export MSSQL_SA_PASSWORD="<demo-only-strong-value>"
+export MSSQL_SA_PASSWORD='DemoStrong!Password123' # single quotes avoid zsh '!' expansion; must include upper, lower, digit, and symbol
 docker compose -f docker-compose.demo.yml -f docker-compose.arm64.yml up --build -d
 ```
 
