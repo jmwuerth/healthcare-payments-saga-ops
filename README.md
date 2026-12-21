@@ -109,6 +109,7 @@ Start with both files (the base compose still provides the API/NGINX services an
 ```bash
 export MSSQL_SA_PASSWORD='DemoStrong!Password123' # single quotes avoid zsh '!' expansion; must include upper, lower, digit, and symbol
 docker compose -f docker-compose.demo.yml -f docker-compose.arm64.yml up --build -d
+BASE_URL=http://localhost:8088 DEMO_ENDPOINTS_ENABLED=true scripts/demo.sh --no-start
 ```
 
 Notes:
