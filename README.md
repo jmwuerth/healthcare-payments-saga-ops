@@ -45,7 +45,7 @@
 
 - **Local in-memory dev loop only:** .NET 10 SDK (`global.json` pins `10.0.100`, `rollForward: latestFeature`), plus `bash`, `curl`, and `python3` for `scripts/demo.sh`. Node.js 24 LTS is needed only for the Angular UI.
 - **Containerized demo:** a container runtime with `docker compose` — Docker Desktop, OrbStack, or Colima + Docker CLI, plus a demo-only `MSSQL_SA_PASSWORD` exported in your shell. **NGINX and SQL Server do NOT need to be installed natively on macOS**: `docker-compose.demo.yml` runs both as Linux containers alongside the chiseled `Payments.Api` container. Neither does `sqlcmd`/`mssql-tools` — schema initialization runs `sqlcmd` inside the SQL Server container.
-- **Apple Silicon (`arm64`) note:** `mcr.microsoft.com/mssql/server:2022-latest` is x86_64-oriented; use an emulator-capable runtime (Docker Desktop / OrbStack Rosetta 2 / Colima x86_64 profile), or override the image with `SQL_IMAGE=mcr.microsoft.com/azure-sql-edge:latest`. The compose file exposes the image via `${SQL_IMAGE}`; the `sqlcmd` initialization flow is the same either way.
+- **Apple Silicon (`arm64`) note:** `mcr.microsoft.com/mssql/server:2022-latest` is x86_64-oriented; use an emulator-capable runtime (Docker Desktop / OrbStack Rosetta 2 / Colima x86_64 profile), or use the native arm64 override below (Azure SQL Edge + `mcr.microsoft.com/mssql-tools` for `sql-init`).
 - **Not required on the MacBook for the container demo:** NGINX, SQL Server, `sqlcmd`, .NET SDK, Node.js. Those host installs are only for the optional inner-loop dev path.
 
 #### Quickest way (container edge: NGINX + API + SQL reference schema)
@@ -69,6 +69,52 @@ BASE_URL=http://localhost:8088 DEMO_ENDPOINTS_ENABLED=true scripts/demo.sh --no-
 ```
 
 The manual `sqlcmd` steps above are optional: `docker-compose.demo.yml` also includes a one-shot `sql-init` job that applies the same script automatically on first start. The SQL service provides the reference schema and runtime persistence. The API selects `SqlPaymentLedgerStore` / `SqlOutboxStore` when `ConnectionStrings:PaymentsSql` is configured (as in `docker-compose.demo.yml`), and falls back to `InMemoryPaymentLedgerStore` / `InMemoryOutboxStore` when no SQL connection string is configured (local dev / unit-test default). To exercise the production edge profile, start with `NGINX_PRODUCTION_MODE=1` and run with `DEMO_ENDPOINTS_ENABLED=false`; NGINX then returns `404` for `/api/demo/*`.
+
+#### Apple Silicon (arm64) native Docker Compose
+
+`mcr.microsoft.com/mssql/server:2022-latest` runs under x86_64 emulation on Apple Silicon. For a native arm64 local run, override the `sql` service with `mcr.microsoft.com/azure-sql-edge:latest` and use the Microsoft `mcr.microsoft.com/mssql-tools` image for `sql-init` (it provides `sqlcmd`):
+
+```yaml
+# docker-compose.arm64.yml (local override, not committed)
+services:
+  sql:
+    image: mcr.microsoft.com/azure-sql-edge:latest
+    platform: linux/arm64
+    healthcheck:
+      test: ["CMD-SHELL", "bash -c '</dev/tcp/localhost/1433'"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+      start_period: 15s
+
+  sql-init:
+    image: mcr.microsoft.com/mssql-tools
+    platform: linux/amd64
+    command:
+      - |
+        set -euo pipefail
+        for i in $$(seq 1 30); do
+          if /opt/mssql-tools/bin/sqlcmd -S sql,1433 -U sa -P "$$MSSQL_SA_PASSWORD" -Q "SELECT 1" >/dev/null 2>&1; then
+            break
+          fi
+          sleep 2
+        done
+        /opt/mssql-tools/bin/sqlcmd -S sql,1433 -U sa -P "$$MSSQL_SA_PASSWORD" -b -Q "IF DB_ID('Payments') IS NULL CREATE DATABASE Payments;"
+        /opt/mssql-tools/bin/sqlcmd -S sql,1433 -U sa -P "$$MSSQL_SA_PASSWORD" -b -d Payments -i /sql/001_init_ledger_and_outbox.sql
+        /opt/mssql-tools/bin/sqlcmd -S sql,1433 -U sa -P "$$MSSQL_SA_PASSWORD" -b -d Payments -i /sql/002_outbox_leasing_and_saga_metadata.sql
+```
+
+Start with both files (the base compose still provides the API/NGINX services and the `MSSQL_SA_PASSWORD`/volume wiring):
+
+```bash
+export MSSQL_SA_PASSWORD="<demo-only-strong-value>"
+docker compose -f docker-compose.demo.yml -f docker-compose.arm64.yml up --build -d
+```
+
+Notes:
+- `azure-sql-edge` is the native `arm64` SQL engine in this override; SQL Server 2022 remains the default in `docker-compose.demo.yml`.
+- The override swaps `sql-init` to `mcr.microsoft.com/mssql-tools` because the init job needs `sqlcmd`. The `mssql-tools` image uses `/opt/mssql-tools/bin/sqlcmd` (without the `mssql-tools18` path and `-C` flag used by the SQL Server 2022 image).
+- The base `docker-compose.demo.yml` also exposes `SQL_IMAGE`/`SQL_PLATFORM` for simple image swaps, but a full native arm64 setup also needs the `sql-init`/healthcheck overrides shown above.
 
 #### Quickest way (local in-memory dev loop, no containers)
 
@@ -543,7 +589,7 @@ Even if an upstream dependency or third-party script is compromised, `frontend/s
 
 - **Local dev (in-memory):** [.NET 10 SDK](https://dotnet.microsoft.com) (`global.json` pins `10.0.100`, `rollForward: latestFeature`), `bash`, `curl`, and `python3` for `scripts/demo.sh`; `uuidgen` is used when present (python3 is the macOS UUID fallback).
 - **Angular UI:** Node.js `^20.19.0`, `^22.12.0`, or `>=24.0.0` (Angular 20 workspace; CI uses 24 LTS). Node is not needed for the containerized demo.
-- **Container demo:** Docker Desktop, OrbStack, or Colima + Docker CLI with `docker compose`. **NGINX and SQL Server are not installed natively on macOS** — they run as Linux containers via `docker-compose.demo.yml`, and `sqlcmd` runs inside the SQL container. On Apple Silicon, enable x86_64 emulation for `mcr.microsoft.com/mssql/server:2022-latest` or set `SQL_IMAGE=mcr.microsoft.com/azure-sql-edge:latest`.
+- **Container demo:** Docker Desktop, OrbStack, or Colima + Docker CLI with `docker compose`. **NGINX and SQL Server are not installed natively on macOS** — they run as Linux containers via `docker-compose.demo.yml`, and `sqlcmd` runs inside the SQL container. On Apple Silicon, use x86_64 emulation for `mcr.microsoft.com/mssql/server:2022-latest` or the native `azure-sql-edge` + `mssql-tools` override in the README's "Apple Silicon (arm64) native Docker Compose" section.
 - **Optional:** GitHub CLI (`gh`) for PRs and [OpenCode](https://opencode.ai) for AI-assisted scaffolding.
 
 ### Build & Run Quality Gates Locally

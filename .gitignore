@@ -490,4 +490,4 @@ frontend/dist/
 
 # Local agent/session transcripts
 session-*.md
-docker-compose.m1.yml
+docker-compose.arm64.yml
