@@ -110,7 +110,8 @@ flowchart LR
 1. **TCP-Level Backpressure:** `PipeOptions` pauses `FillPipeAsync` at `65,536` bytes and resumes at `32,768` bytes if downstream processing slows down.
 2. **Span-First Parsing:** `TryReadLine` slices the `ReadOnlySequence<byte>` at the next `\n` and `Utf8JsonReader` reads GUIDs and decimals directly from the UTF-8 bytes. The provider NPI is materialized once per frame because the command carries it as a `string`, so the accurate claim is "no intermediate string payloads", not "zero allocations". A hybrid `SequenceReader<byte>` reader remains on the roadmap.
 3. **Tenant Stamp:** `POST /api/claims/ingest-batch` resolves the tenant before ingestion and stamps every NDJSON frame with that `TenantId`; client bodies cannot choose a tenant.
-4. **Consumer Backpressure:** `Channel.CreateBounded<ClaimPaymentCommand>(10_000)` with `BoundedChannelFullMode.Wait` asynchronously suspends ingestion tasks rather than dropping messages or buffering unboundedly in RAM.
+4. **Durable Poison-Frame DLQ + Admin Replay:** malformed frames are persisted to the ingest dead-letter store (`dbo.IngestDeadLetterFrames` in SQL mode; in-memory parity in dev/tests) with bounded payload (64KB), SHA-256 hash, failure reason, trace id, and `Quarantined` status before they are counted/rejected. Dev/admin replay (`POST /api/demo/ingest-dlq/{id}/replay`) is tenant-scoped, supports optional corrected payload repair, rejects truncated/still-invalid payloads with `422` (keeps `Quarantined`), and transitions `Quarantined -> Replayed` idempotently (SQL atomic `WHERE Status='Quarantined'` guard; repeated replay returns `alreadyReplayed: true` with no re-ingest). Raw payloads stay out of structured logs.
+5. **Consumer Backpressure:** `Channel.CreateBounded<ClaimPaymentCommand>(10_000)` with `BoundedChannelFullMode.Wait` asynchronously suspends ingestion tasks rather than dropping messages or buffering unboundedly in RAM.
 
 ---
 

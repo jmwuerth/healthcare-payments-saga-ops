@@ -248,9 +248,76 @@ public sealed partial class ClaimStreamIngestor(
         return claimId == Guid.Empty ? null : new ClaimPaymentCommand(tenantId, claimId, payerId, npi, amount, traceId);
     }
 
+    public async Task<IngestDlqReplayResult> ReplayDeadLetterAsync(
+        Guid tenantId,
+        Guid deadLetterId,
+        string? correctedPayload,
+        CancellationToken ct)
+    {
+        using var activity = Telemetry.StartActivity("ReplayIngestDeadLetter");
+        string replayTraceId = activity?.TraceId.ToString() ?? ActivityTraceId.CreateRandom().ToString();
+        activity?.SetTag("tenant.id", tenantId);
+        activity?.SetTag("dlq.dead_letter_id", deadLetterId);
+
+        IngestDlqReplayResult result = await deadLetterStore.TryReplayAsync(
+            tenantId,
+            deadLetterId,
+            replayTraceId,
+            timeProvider.GetUtcNow(),
+            async (frame, token) => await TryIngestReplayPayloadAsync(frame, correctedPayload, replayTraceId, token).ConfigureAwait(false),
+            ct).ConfigureAwait(false);
+
+        LogReplayOutcome(logger, replayTraceId, deadLetterId, result.Outcome.ToString(), result.Frame?.Status.ToString() ?? "Missing");
+        return result;
+    }
+
+    private async Task<(bool Success, string? Error)> TryIngestReplayPayloadAsync(
+        IngestDeadLetterFrame frame,
+        string? correctedPayload,
+        string replayTraceId,
+        CancellationToken ct)
+    {
+        ReadOnlyMemory<byte> payload = correctedPayload is not null
+            ? System.Text.Encoding.UTF8.GetBytes(correctedPayload)
+            : frame.Payload;
+
+        if (payload.IsEmpty)
+            return (false, "Payload is empty.");
+
+        // Validate and parse as a single NDJSON frame using the same parser as ingest.
+        // A corrected payload may omit a trailing newline.
+        ReadOnlySequence<byte> sequence = new(payload);
+        ReadOnlySequence<byte> trimmed = TrimCarriageReturn(sequence);
+        if (TryReadLine(ref sequence, out ReadOnlySequence<byte> line))
+        {
+            trimmed = TrimCarriageReturn(line);
+            // Reject multi-record payloads for a single DLQ replay.
+            ReadOnlySequence<byte> rest = sequence;
+            if (TryReadLine(ref rest, out _) || !TrimCarriageReturn(rest).IsEmpty)
+                return (false, "Replay payload must contain exactly one NDJSON frame.");
+        }
+
+        try
+        {
+            ClaimPaymentCommand? cmd = ParseFrame(trimmed, frame.TenantId, replayTraceId);
+            if (cmd is null)
+                return (false, "Frame is missing claimId.");
+
+            await channelWriter.WriteAsync(cmd, ct).ConfigureAwait(false);
+            return (true, null);
+        }
+        catch (Exception ex) when (ex is JsonException or FormatException or InvalidOperationException)
+        {
+            return (false, ex.Message);
+        }
+    }
+
     [LoggerMessage(1, LogLevel.Warning, "Trace={TraceId} quarantined malformed claim frame DeadLetterId={DeadLetterId} Reason={Reason} Bytes={Bytes}.")]
     private static partial void LogMalformedFrame(ILogger logger, string traceId, Guid deadLetterId, string reason, long bytes);
 
     [LoggerMessage(2, LogLevel.Warning, "Trace={TraceId} quarantined claim frame DeadLetterId={DeadLetterId} Reason=MissingClaimId Bytes={Bytes}.")]
     private static partial void LogMissingClaimId(ILogger logger, string traceId, Guid deadLetterId, long bytes);
+
+    [LoggerMessage(3, LogLevel.Information, "Trace={TraceId} ingest DLQ replay DeadLetterId={DeadLetterId} Outcome={Outcome} Status={Status}.")]
+    private static partial void LogReplayOutcome(ILogger logger, string traceId, Guid deadLetterId, string outcome, string status);
 }

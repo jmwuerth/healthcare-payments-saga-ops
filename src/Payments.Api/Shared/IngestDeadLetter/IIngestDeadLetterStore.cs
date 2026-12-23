@@ -20,7 +20,10 @@ public sealed record IngestDeadLetterFrame(
     string PayloadHash,
     bool IsPayloadTruncated,
     IngestDeadLetterStatus Status,
-    DateTimeOffset QuarantinedAtUtc);
+    DateTimeOffset QuarantinedAtUtc,
+    DateTimeOffset? ReplayedAtUtc = null,
+    string? ReplayTraceId = null,
+    int ReplayCount = 0);
 
 public static class IngestDeadLetterFrameFactory
 {
@@ -61,9 +64,32 @@ public static class IngestDeadLetterFrameFactory
     }
 }
 
+public enum IngestDlqReplayOutcome
+{
+    Replayed,
+    AlreadyReplayed,
+    NotFound,
+    TenantMismatch,
+    TruncatedPayload,
+    InvalidPayload
+}
+
+public sealed record IngestDlqReplayResult(
+    IngestDlqReplayOutcome Outcome,
+    IngestDeadLetterFrame? Frame,
+    string? ValidationError = null);
+
 public interface IIngestDeadLetterStore
 {
     Task<IngestDeadLetterFrame> SaveAsync(IngestDeadLetterFrame frame, CancellationToken ct);
 
     IReadOnlyList<IngestDeadLetterFrame> Snapshot(Guid? tenantId = null);
+
+    Task<IngestDlqReplayResult> TryReplayAsync(
+        Guid tenantId,
+        Guid deadLetterId,
+        string replayTraceId,
+        DateTimeOffset replayedAtUtc,
+        Func<IngestDeadLetterFrame, CancellationToken, Task<(bool Success, string? Error)>> replayAsync,
+        CancellationToken ct);
 }

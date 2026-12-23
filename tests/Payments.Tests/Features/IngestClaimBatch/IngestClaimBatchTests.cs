@@ -123,6 +123,47 @@ public sealed class ClaimStreamIngestorTests
         Assert.False(channel.Reader.TryRead(out _));
     }
 
+    [Fact]
+    public async Task ReplayDeadLetter_TruncatedPayload_ShouldRejectWithoutReingest()
+    {
+        var channel = Channel.CreateBounded<ClaimPaymentCommand>(100);
+        var dlq = new InMemoryIngestDeadLetterStore();
+        var ingestor = new ClaimStreamIngestor(channel.Writer, dlq, TimeProvider.System, NullLogger<ClaimStreamIngestor>.Instance);
+        var truncated = IngestDeadLetterFrameFactory.Create(TestTenant.Default, "trace-1", "MalformedFrame", null, Encoding.UTF8.GetBytes("{bad"), DateTimeOffset.UtcNow) with { IsPayloadTruncated = true };
+        await dlq.SaveAsync(truncated, CancellationToken.None);
+
+        IngestDlqReplayResult result = await ingestor.ReplayDeadLetterAsync(TestTenant.Default, truncated.DeadLetterId, correctedPayload: "{}", CancellationToken.None);
+
+        Assert.Equal(IngestDlqReplayOutcome.TruncatedPayload, result.Outcome);
+        Assert.False(channel.Reader.TryRead(out _));
+        Assert.Equal(IngestDeadLetterStatus.Quarantined, dlq.Snapshot(TestTenant.Default).Single().Status);
+    }
+
+    [Fact]
+    public async Task ReplayDeadLetter_ValidCorrectedPayload_ShouldMarkReplayed_AndBeIdempotent()
+    {
+        var channel = Channel.CreateBounded<ClaimPaymentCommand>(100);
+        var dlq = new InMemoryIngestDeadLetterStore();
+        var ingestor = new ClaimStreamIngestor(channel.Writer, dlq, TimeProvider.System, NullLogger<ClaimStreamIngestor>.Instance);
+        await using var stream = new MemoryStream(Encoding.UTF8.GetBytes("{bad json}\n"));
+        await ingestor.IngestStreamAsync(stream, TestTenant.Default, CancellationToken.None);
+        IngestDeadLetterFrame frame = dlq.Snapshot(TestTenant.Default).Single();
+        string corrected = Frame(Guid.NewGuid());
+
+        IngestDlqReplayResult replayed = await ingestor.ReplayDeadLetterAsync(TestTenant.Default, frame.DeadLetterId, corrected, CancellationToken.None);
+        IngestDlqReplayResult replayedAgain = await ingestor.ReplayDeadLetterAsync(TestTenant.Default, frame.DeadLetterId, corrected, CancellationToken.None);
+
+        Assert.Equal(IngestDlqReplayOutcome.Replayed, replayed.Outcome);
+        Assert.Equal(IngestDlqReplayOutcome.AlreadyReplayed, replayedAgain.Outcome);
+        Assert.True(channel.Reader.TryRead(out ClaimPaymentCommand? cmd));
+        Assert.Equal("1234567890", cmd.ProviderNpi);
+        Assert.False(channel.Reader.TryRead(out _));
+        IngestDeadLetterFrame stored = dlq.Snapshot(TestTenant.Default).Single();
+        Assert.Equal(IngestDeadLetterStatus.Replayed, stored.Status);
+        Assert.Equal(1, stored.ReplayCount);
+        Assert.False(string.IsNullOrWhiteSpace(stored.ReplayTraceId));
+    }
+
     private static ClaimStreamIngestor CreateIngestor(out ChannelReader<ClaimPaymentCommand> reader, out InMemoryIngestDeadLetterStore dlq)
     {
         var channel = Channel.CreateBounded<ClaimPaymentCommand>(100);
@@ -136,6 +177,8 @@ public sealed class ClaimStreamIngestorTests
         public Task<IngestDeadLetterFrame> SaveAsync(IngestDeadLetterFrame frame, CancellationToken ct) =>
             throw new InvalidOperationException("DLQ unavailable");
         public IReadOnlyList<IngestDeadLetterFrame> Snapshot(Guid? tenantId = null) => [];
+        public Task<IngestDlqReplayResult> TryReplayAsync(Guid tenantId, Guid deadLetterId, string replayTraceId, DateTimeOffset replayedAtUtc, Func<IngestDeadLetterFrame, CancellationToken, Task<(bool Success, string? Error)>> replayAsync, CancellationToken ct) =>
+            Task.FromResult(new IngestDlqReplayResult(IngestDlqReplayOutcome.NotFound, null));
     }
 
     private static async Task<IngestResult> IngestAsync(ClaimStreamIngestor ingestor, string ndjson)

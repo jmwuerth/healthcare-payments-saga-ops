@@ -1,5 +1,6 @@
 using System.Text.Json;
 using Payments.Api.Clearinghouse;
+using Payments.Api.Features.IngestClaimBatch;
 using Payments.Api.Features.ReconcileStuckSagas;
 using Payments.Api.Features.SettleClaim;
 using Payments.Api.IngestDeadLetter;
@@ -63,10 +64,61 @@ public static class DemoEndpoints
                 frame.IsPayloadTruncated,
                 status = frame.Status.ToString(),
                 frame.QuarantinedAtUtc,
+                frame.ReplayedAtUtc,
+                frame.ReplayTraceId,
+                frame.ReplayCount,
                 payloadBase64 = Convert.ToBase64String(frame.Payload)
             });
 
             return Results.Ok(frames);
+        });
+
+        endpoints.MapPost("/api/demo/ingest-dlq/{deadLetterId:guid}/replay", async Task<IResult> (
+            Guid deadLetterId,
+            ReplayDeadLetterRequest? request,
+            ClaimStreamIngestor ingestor,
+            ITenantContextAccessor tenantAccessor,
+            CancellationToken ct) =>
+        {
+            var tenant = tenantAccessor.Current;
+            if (tenant is null) return Results.BadRequest(new { error = "Tenant context missing." });
+
+            IngestDlqReplayResult result = await ingestor.ReplayDeadLetterAsync(tenant.TenantId, deadLetterId, request?.CorrectedPayload, ct);
+            return result.Outcome switch
+            {
+                IngestDlqReplayOutcome.NotFound => Results.NotFound(new { error = "Dead-letter frame not found." }),
+                IngestDlqReplayOutcome.TenantMismatch => Results.NotFound(new { error = "Dead-letter frame not found." }),
+                IngestDlqReplayOutcome.AlreadyReplayed => Results.Ok(new
+                {
+                    alreadyReplayed = true,
+                    deadLetterId,
+                    status = result.Frame?.Status.ToString(),
+                    replayedAtUtc = result.Frame?.ReplayedAtUtc,
+                    replayTraceId = result.Frame?.ReplayTraceId,
+                    replayCount = result.Frame?.ReplayCount ?? 0
+                }),
+                IngestDlqReplayOutcome.TruncatedPayload => Results.UnprocessableEntity(new
+                {
+                    error = result.ValidationError ?? "Stored payload is truncated; automated replay is not safe.",
+                    deadLetterId,
+                    status = result.Frame?.Status.ToString() ?? "Quarantined"
+                }),
+                IngestDlqReplayOutcome.InvalidPayload => Results.UnprocessableEntity(new
+                {
+                    error = result.ValidationError ?? "Payload is invalid.",
+                    deadLetterId,
+                    status = result.Frame?.Status.ToString() ?? "Quarantined"
+                }),
+                IngestDlqReplayOutcome.Replayed => Results.Ok(new
+                {
+                    deadLetterId,
+                    status = result.Frame?.Status.ToString(),
+                    replayedAtUtc = result.Frame?.ReplayedAtUtc,
+                    replayTraceId = result.Frame?.ReplayTraceId,
+                    replayCount = result.Frame?.ReplayCount ?? 0
+                }),
+                _ => Results.StatusCode(StatusCodes.Status500InternalServerError)
+            };
         });
 
         // Deterministic reconciliation demo: create a stuck Reserved saga, then reconcile once.
@@ -162,5 +214,7 @@ public static class DemoEndpoints
         string? TraceId,
         int? AgeSeconds,
         string? ClearinghouseStatus);
+
+    internal sealed record ReplayDeadLetterRequest(string? CorrectedPayload);
 #pragma warning restore S3903
 }

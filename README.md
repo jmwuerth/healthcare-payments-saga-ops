@@ -39,7 +39,15 @@
 2. **Retrying a timeout (Idempotent replay):** The client resends the same `ClaimId`; our API looks up `(TenantId, ClaimId)` and hands back the *exact same* `SagaId` and settled outcome.
 3. **Checking status or reconciling (`GetSagaStatus` / `ReconcileStuckSagas`):** Engineers and background workers query by `SagaId` to inspect whether funds are held (`Reserved`), completed (`Settled`), or refunded (`Compensated`).
 
-### THE DEMO (Saga, Reconciliation, Tenancy)
+### THE DEMO (Saga, Reconciliation, Tenancy, Poison-Frame DLQ & Replay)
+
+This demo walks through the end-to-end payment safety story:
+
+- **Saga settlement & compensation:** happy-path settle, idempotent replay (same `ClaimId`), and deterministic compensation (NPI starting with `999`).
+- **Poison-frame DLQ quarantine:** malformed NDJSON is durably quarantined (not dropped), valid frames continue, and quarantined records are inspectable via `GET /api/demo/ingest-dlq`.
+- **Idempotent admin replay:** a quarantined frame can be repaired/replayed via `POST /api/demo/ingest-dlq/{deadLetterId}/replay` (optional `correctedPayload`), with idempotent `Quarantined -> Replayed` transition and no double re-ingest on repeated replay.
+- **Tenant isolation & operations:** per-tenant balances/sagas/DLQ visibility, status-driven reconciliation of stuck reservations, and edge controls (rate limiting / demo-route gating).
+
 
 #### What a macOS engineer needs installed
 
@@ -69,6 +77,10 @@ docker compose -f docker-compose.demo.yml exec sql /opt/mssql-tools18/bin/sqlcmd
 docker compose -f docker-compose.demo.yml exec sql /opt/mssql-tools18/bin/sqlcmd \
   -S localhost -U sa -P "$MSSQL_SA_PASSWORD" -C -d Payments \
   -i /sql/003_ingest_dead_letter_frames.sql
+
+docker compose -f docker-compose.demo.yml exec sql /opt/mssql-tools18/bin/sqlcmd \
+  -S localhost -U sa -P "$MSSQL_SA_PASSWORD" -C -d Payments \
+  -i /sql/004_ingest_dlq_replay_metadata.sql
 
 # run the walkthrough through the edge (default http://localhost:8088)
 BASE_URL=http://localhost:8088 DEMO_ENDPOINTS_ENABLED=true scripts/demo.sh --no-start
@@ -109,6 +121,7 @@ services:
         /opt/mssql-tools/bin/sqlcmd -S sql,1433 -U sa -P "$$MSSQL_SA_PASSWORD" -b -d Payments -i /sql/001_init_ledger_and_outbox.sql
         /opt/mssql-tools/bin/sqlcmd -S sql,1433 -U sa -P "$$MSSQL_SA_PASSWORD" -b -d Payments -i /sql/002_outbox_leasing_and_saga_metadata.sql
         /opt/mssql-tools/bin/sqlcmd -S sql,1433 -U sa -P "$$MSSQL_SA_PASSWORD" -b -d Payments -i /sql/003_ingest_dead_letter_frames.sql
+        /opt/mssql-tools/bin/sqlcmd -S sql,1433 -U sa -P "$$MSSQL_SA_PASSWORD" -b -d Payments -i /sql/004_ingest_dlq_replay_metadata.sql
 ```
 
 Start with both files (the base compose still provides the API/NGINX services and the `MSSQL_SA_PASSWORD`/volume wiring):
@@ -151,8 +164,8 @@ You can override the target with `BASE_URL=...`, `PAYER_ID=...`, and `TENANT_ID=
 Malformed NDJSON ingest frames are no longer only counted in memory. `POST /api/claims/ingest-batch` durably quarantines poison frames before rejecting them, while valid frames continue to the bounded `Channel<T>` consumer.
 
 - **Durability:** Quarantined malformed frames persist to `dbo.IngestDeadLetterFrames` in SQL Server (`sql/003_ingest_dead_letter_frames.sql`) when `ConnectionStrings:PaymentsSql` is configured. The same contract is implemented by an in-memory parity store for tests and local no-SQL dev (`Persistence:UseInMemory` / default local mode), so unprocessable frames survive process restarts in SQL deployments instead of being dropped from memory.
-- **Forensics & Replay Readiness:** Each DLQ record captures the bounded raw payload (up to 64KB, with `IsPayloadTruncated`), a SHA-256 `PayloadHash` (computed over the original payload), `FailureReason`, `TraceId`, exception metadata, byte length, quarantine timestamp, and `Status` (`Quarantined`). This provides full auditability and prepares the schema for a future administrative replay workflow (`Quarantined` -> `Replayed`) while keeping sensitive raw payloads out of structured logs (logs include `DeadLetterId`, `TraceId`, reason, and byte length only).
-- **Tenant Isolation & Observability:** DLQ rows are tenant-scoped (`TenantId`) and protected by the existing `Security.TenantFilter` Row-Level Security (RLS) predicate in SQL. In Development, `/api/demo/ingest-dlq` (mirroring `/api/demo/outbox`) lists quarantined frames for the resolved tenant for inspection; production keeps demo endpoints disabled behind the edge profile.
+- **Forensics & Replay Readiness:** Each DLQ record captures the bounded raw payload (up to 64KB, with `IsPayloadTruncated`), a SHA-256 `PayloadHash` (computed over the original payload), `FailureReason`, `TraceId`, exception metadata, byte length, quarantine timestamp, and lifecycle status (`Quarantined` / `Replayed`) plus replay audit metadata (`ReplayedAtUtc`, `ReplayTraceId`, `ReplayCount`). This provides full auditability and supports administrative repair-on-replay while keeping sensitive raw payloads out of structured logs (logs include `DeadLetterId`, `ReplayTraceId`, outcome, and status only).
+- **Tenant Isolation & Observability:** DLQ rows are tenant-scoped (`TenantId`) and protected by the existing `Security.TenantFilter` Row-Level Security (RLS) predicate in SQL. In Development, `/api/demo/ingest-dlq` lists quarantined frames for the resolved tenant and `POST /api/demo/ingest-dlq/{deadLetterId}/replay` replays a frame (optional `{ "correctedPayload": "..." }` for repair). Replay is tenant-scoped (`404` for missing/cross-tenant), idempotent for already-replayed frames (`200` with `alreadyReplayed: true`; no re-ingest), rejects truncated payloads / still-invalid payloads with `422` (status remains `Quarantined`), and uses SQL optimistic concurrency (`Status='Quarantined'` guard) to prevent double replay. Production keeps demo endpoints disabled behind the edge profile.
 
 ## Manual / interactive option
 
@@ -531,7 +544,7 @@ flowchart TD
     class DDL,SIM ref
 ```
 
-> Diagram reflects the runnable template: in-memory ledger and outbox, `SimulatedClearinghouseGateway` as the default ACH path (the HTTP gateway is used only when `Clearinghouse:BaseUrl` is configured), a leased/fenced outbox relay, and durable poison-frame DLQ quarantine. `sql/001_init_ledger_and_outbox.sql`, `sql/002_outbox_leasing_and_saga_metadata.sql`, and `sql/003_ingest_dead_letter_frames.sql` are reference DDL/migrations.
+> Diagram reflects the runnable template: in-memory ledger and outbox, `SimulatedClearinghouseGateway` as the default ACH path (the HTTP gateway is used only when `Clearinghouse:BaseUrl` is configured), a leased/fenced outbox relay, and durable poison-frame DLQ quarantine. `sql/001_init_ledger_and_outbox.sql`, `sql/002_outbox_leasing_and_saga_metadata.sql`, `sql/003_ingest_dead_letter_frames.sql`, and `sql/004_ingest_dlq_replay_metadata.sql` are reference DDL/migrations.
 
 * **Non-Blocking Batch Ingestion (`Features/IngestClaimBatch/ClaimStreamIngestor.cs`):** Streams raw NDJSON claim batches through `System.IO.Pipelines` (default `64 KB` / `32 KB` watermarks) into a bounded `Channel<T>` (`10,000`, `FullMode.Wait`). The resolved tenant is stamped onto every frame; request bodies cannot choose a tenant. `Utf8JsonReader` parses directly over the `ReadOnlySequence<byte>`: GUIDs and decimals never materialize as strings, while the provider NPI is materialized once per frame. Malformed frames are quarantined and counted (`rejected`) instead of failing the batch, and a final record without a trailing newline is still flushed.
 * **Saga Orchestration & Transactional Outbox (`Features/SettleClaim/SettleClaimHandler.cs` & `001_init_ledger_and_outbox.sql`):**
@@ -546,7 +559,7 @@ flowchart TD
 * **Anti-Thundering-Herd Resilience (`Program.cs`, `Shared/Tenancy/`, `Shared/Clearinghouse/`, `Features/SettleClaim/`):** A `PaymentIngressPolicy` token bucket partitioned by `TenantId` (`QueueLimit = 0`) sheds overload with `429 Too Many Requests`, a `problem+json` body and a cryptographically jittered `Retry-After` (1–5 s); the ACH client is wrapped in `AchClearinghouseGuard` (decorrelated-jitter exponential retries, `FailureRatio = 0.5` circuit breaker, 2 s per-attempt timeout); and concurrent retries for one `(TenantId, ClaimId)` are coalesced single-flight, so 50 duplicate posts produce exactly one clearinghouse call.
 * **Supply-Chain & Blast-Radius Gates (`Directory.Build.props`, `Directory.Packages.props`, `sql/001_init_ledger_and_outbox.sql`, `frontend/src/index.html`, `.github/workflows/security-scan.yml`, `.trivyignore.yaml`):** Central package management with committed `packages.lock.json` files and `--locked-mode` restores; `latest-recommended` analyzers plus pinned private `SecurityCodeScan` / `SonarAnalyzer` with warnings-as-errors; SHA-pinned Trivy filesystem/config scanning that fails only on `CRITICAL,HIGH`; least-privilege SQL RBAC (`GRANT EXECUTE` only, `DENY` direct table access); and a strict CSP meta tag that blocks third-party scripts and unauthorized data exfiltration. The only Trivy exception is `DS-0026` (`LOW`, Dockerfile `HEALTHCHECK`), documented in `.trivyignore.yaml`: the chiseled runtime image intentionally has no shell/`curl`/`wget`, and container health is checked externally by Compose/orchestrator probes.
 
-> **Reference Template Boundary:** `Payments.Api` is framework-first rather than dependency-free: the single runtime NuGet dependency is `Microsoft.Extensions.Http.Resilience` (ACH egress), while the ledger, outbox and clearinghouse simulator remain in-process so the runnable API needs no database or external service. Reference T-SQL DDL (`sql/001_init_ledger_and_outbox.sql`, `sql/002_outbox_leasing_and_saga_metadata.sql`, `sql/003_ingest_dead_letter_frames.sql`) is provided for production wiring. See [Section 4 of `docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md#4-template-scope-vs-production-hardening-roadmap) and [`docs/ROADMAP.md`](docs/ROADMAP.md) for the remaining hardening roadmap (SQL-backed outbox relay with `UPDLOCK/READPAST` leasing at production scale, authenticated DLQ replay workflows, and `Testcontainers.MsSql` / OpenTelemetry OTLP integration).
+> **Reference Template Boundary:** `Payments.Api` is framework-first rather than dependency-free: the single runtime NuGet dependency is `Microsoft.Extensions.Http.Resilience` (ACH egress), while the ledger, outbox and clearinghouse simulator remain in-process so the runnable API needs no database or external service. Reference T-SQL DDL (`sql/001_init_ledger_and_outbox.sql`, `sql/002_outbox_leasing_and_saga_metadata.sql`, `sql/003_ingest_dead_letter_frames.sql`, `sql/004_ingest_dlq_replay_metadata.sql`) is provided for production wiring. See [Section 4 of `docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md#4-template-scope-vs-production-hardening-roadmap) and [`docs/ROADMAP.md`](docs/ROADMAP.md) for the remaining hardening roadmap (SQL-backed outbox relay with `UPDLOCK/READPAST` leasing at production scale, authenticated DLQ replay workflows, and `Testcontainers.MsSql` / OpenTelemetry OTLP integration).
 
 ### Why Saga + Transactional Outbox Over Two-Phase Commit (2PC)?
 
