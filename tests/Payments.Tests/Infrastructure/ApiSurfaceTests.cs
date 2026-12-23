@@ -114,6 +114,34 @@ public sealed class ApiSurfaceTests
     }
 
     [Fact]
+    public async Task IngestBatch_PoisonFrame_ShouldBeInspectableInDemoDlq_ByTenant()
+    {
+        await using var factory = new WebApplicationFactory<Program>();
+        using HttpClient tenantA = factory.CreateClient();
+        tenantA.DefaultRequestHeaders.Add(Payments.Api.Tenancy.TenantContextKeys.HeaderName, TestTenant.Default.ToString("D"));
+        using HttpClient tenantB = factory.CreateClient();
+        tenantB.DefaultRequestHeaders.Add(Payments.Api.Tenancy.TenantContextKeys.HeaderName, TestTenant.Other.ToString("D"));
+
+        using var content = new StringContent("{ not-json }\n", Encoding.UTF8, "application/x-ndjson");
+        HttpResponseMessage ingest = await tenantA.PostAsync("/api/claims/ingest-batch", content);
+        Assert.Equal(HttpStatusCode.Accepted, ingest.StatusCode);
+
+        HttpResponseMessage dlqResponse = await tenantA.GetAsync("/api/demo/ingest-dlq");
+        Assert.Equal(HttpStatusCode.OK, dlqResponse.StatusCode);
+        using JsonDocument dlq = JsonDocument.Parse(await dlqResponse.Content.ReadAsStringAsync());
+        JsonElement row = Assert.Single(dlq.RootElement.EnumerateArray());
+        Assert.Equal(TestTenant.Default.ToString("D"), row.GetProperty("tenantId").GetString());
+        Assert.Equal("MalformedFrame", row.GetProperty("failureReason").GetString());
+        Assert.Equal("Quarantined", row.GetProperty("status").GetString());
+        Assert.False(string.IsNullOrWhiteSpace(row.GetProperty("payloadHash").GetString()));
+        Assert.Equal("{ not-json }", Encoding.UTF8.GetString(Convert.FromBase64String(row.GetProperty("payloadBase64").GetString()!)));
+
+        HttpResponseMessage otherDlq = await tenantB.GetAsync("/api/demo/ingest-dlq");
+        using JsonDocument otherDoc = JsonDocument.Parse(await otherDlq.Content.ReadAsStringAsync());
+        Assert.Empty(otherDoc.RootElement.EnumerateArray());
+    }
+
+    [Fact]
     public async Task TenantlessRequest_ShouldReturn400ProblemDetails()
     {
         await using var factory = new WebApplicationFactory<Program>();

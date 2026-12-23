@@ -3,6 +3,7 @@ using System.Diagnostics;
 using System.IO.Pipelines;
 using System.Text.Json;
 using System.Threading.Channels;
+using Payments.Api.IngestDeadLetter;
 
 namespace Payments.Api.Features.IngestClaimBatch;
 
@@ -24,10 +25,13 @@ public sealed record IngestResult(int Queued, int Rejected)
 /// High-throughput, non-blocking batch ingestor.
 /// Streams raw NDJSON claim bytes via System.IO.Pipelines using ReadOnlySequence/Span,
 /// then hands off to a Bounded Channel with backpressure (BoundedChannelFullMode.Wait).
-/// Malformed frames are quarantined (logged and counted) so one bad record cannot fail the batch.
+/// Malformed frames are durably quarantined to the ingest DLQ (logged and counted) so one bad
+/// record cannot fail the batch. DLQ persistence failures surface; unprocessable frames are never silently dropped.
 /// </summary>
 public sealed partial class ClaimStreamIngestor(
     ChannelWriter<ClaimPaymentCommand> channelWriter,
+    IIngestDeadLetterStore deadLetterStore,
+    TimeProvider timeProvider,
     ILogger<ClaimStreamIngestor> logger)
 {
     public static readonly ActivitySource Telemetry = new("COMPANYNAME.HealthcarePayments.Ingestor");
@@ -137,22 +141,57 @@ public sealed partial class ClaimStreamIngestor(
         }
         catch (Exception ex) when (ex is JsonException or FormatException or InvalidOperationException)
         {
-            // Poison frame: quarantine it, keep the rest of the batch flowing.
+            // Poison frame: durably quarantine it, then keep the rest of the batch flowing.
+            // Persistence failure is intentional: never silently drop an unprocessable claim.
+            IngestDeadLetterFrame deadLetter = await PersistDeadLetterAsync(
+                trimmed,
+                tenantId,
+                traceId,
+                "MalformedFrame",
+                ex,
+                ct);
             onItemRejected();
-            LogMalformedFrame(logger, ex, traceId, trimmed.Length);
+            LogMalformedFrame(logger, traceId, deadLetter.DeadLetterId, deadLetter.FailureReason, deadLetter.ByteLength);
             return;
         }
 
         if (cmd is null)
         {
+            IngestDeadLetterFrame deadLetter = await PersistDeadLetterAsync(
+                trimmed,
+                tenantId,
+                traceId,
+                "MissingClaimId",
+                exception: null,
+                ct);
             onItemRejected();
-            LogMissingClaimId(logger, traceId);
+            LogMissingClaimId(logger, traceId, deadLetter.DeadLetterId, deadLetter.ByteLength);
             return;
         }
 
         // Non-blocking async backpressure: suspends task without pinning OS threads
         await channelWriter.WriteAsync(cmd, ct);
         onItemEnqueued();
+    }
+
+    private async Task<IngestDeadLetterFrame> PersistDeadLetterAsync(
+        ReadOnlySequence<byte> frame,
+        Guid tenantId,
+        string traceId,
+        string failureReason,
+        Exception? exception,
+        CancellationToken ct)
+    {
+        byte[] payload = frame.ToArray();
+        IngestDeadLetterFrame record = IngestDeadLetterFrameFactory.Create(
+            tenantId,
+            traceId,
+            failureReason,
+            exception,
+            payload,
+            timeProvider.GetUtcNow());
+
+        return await deadLetterStore.SaveAsync(record, ct).ConfigureAwait(false);
     }
 
     private static bool TryReadLine(ref ReadOnlySequence<byte> buffer, out ReadOnlySequence<byte> line)
@@ -209,9 +248,9 @@ public sealed partial class ClaimStreamIngestor(
         return claimId == Guid.Empty ? null : new ClaimPaymentCommand(tenantId, claimId, payerId, npi, amount, traceId);
     }
 
-    [LoggerMessage(1, LogLevel.Warning, "Trace={TraceId} quarantined malformed claim frame ({Bytes} bytes).")]
-    private static partial void LogMalformedFrame(ILogger logger, Exception exception, string traceId, long bytes);
+    [LoggerMessage(1, LogLevel.Warning, "Trace={TraceId} quarantined malformed claim frame DeadLetterId={DeadLetterId} Reason={Reason} Bytes={Bytes}.")]
+    private static partial void LogMalformedFrame(ILogger logger, string traceId, Guid deadLetterId, string reason, long bytes);
 
-    [LoggerMessage(2, LogLevel.Warning, "Trace={TraceId} quarantined claim frame with no claimId.")]
-    private static partial void LogMissingClaimId(ILogger logger, string traceId);
+    [LoggerMessage(2, LogLevel.Warning, "Trace={TraceId} quarantined claim frame DeadLetterId={DeadLetterId} Reason=MissingClaimId Bytes={Bytes}.")]
+    private static partial void LogMissingClaimId(ILogger logger, string traceId, Guid deadLetterId, long bytes);
 }

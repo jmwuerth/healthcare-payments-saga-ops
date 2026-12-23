@@ -14,6 +14,7 @@ using Payments.Api.Features.GetSagaStatus;
 using Payments.Api.Features.IngestClaimBatch;
 using Payments.Api.Features.ReconcileStuckSagas;
 using Payments.Api.Features.SettleClaim;
+using Payments.Api.IngestDeadLetter;
 using Payments.Api.Ledger;
 using Payments.Api.Observability;
 using Payments.Api.Outbox;
@@ -47,6 +48,7 @@ if (useSql)
     builder.Services.AddSingleton(new SqlConnectionFactory(sqlConnectionString!));
     builder.Services.AddSingleton<IPaymentLedgerStore, SqlPaymentLedgerStore>();
     builder.Services.AddSingleton<IOutboxStore, SqlOutboxStore>();
+    builder.Services.AddSingleton<IIngestDeadLetterStore, SqlIngestDeadLetterStore>();
 }
 else
 {
@@ -54,6 +56,7 @@ else
     builder.Services.AddSingleton<IPaymentLedgerStore>(sp => sp.GetRequiredService<InMemoryPaymentLedgerStore>());
     builder.Services.AddSingleton<InMemoryOutboxStore>();
     builder.Services.AddSingleton<IOutboxStore>(sp => sp.GetRequiredService<InMemoryOutboxStore>());
+    builder.Services.AddSingleton<IIngestDeadLetterStore, InMemoryIngestDeadLetterStore>();
 }
 
 builder.Services.AddSingleton<SimulatedClearinghouseGateway>();
