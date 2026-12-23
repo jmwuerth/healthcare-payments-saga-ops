@@ -108,6 +108,7 @@ services:
         /opt/mssql-tools/bin/sqlcmd -S sql,1433 -U sa -P "$$MSSQL_SA_PASSWORD" -b -Q "IF DB_ID('Payments') IS NULL CREATE DATABASE Payments;"
         /opt/mssql-tools/bin/sqlcmd -S sql,1433 -U sa -P "$$MSSQL_SA_PASSWORD" -b -d Payments -i /sql/001_init_ledger_and_outbox.sql
         /opt/mssql-tools/bin/sqlcmd -S sql,1433 -U sa -P "$$MSSQL_SA_PASSWORD" -b -d Payments -i /sql/002_outbox_leasing_and_saga_metadata.sql
+        /opt/mssql-tools/bin/sqlcmd -S sql,1433 -U sa -P "$$MSSQL_SA_PASSWORD" -b -d Payments -i /sql/003_ingest_dead_letter_frames.sql
 ```
 
 Start with both files (the base compose still provides the API/NGINX services and the `MSSQL_SA_PASSWORD`/volume wiring):
