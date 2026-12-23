@@ -1,4 +1,5 @@
 using System.Data;
+using System.Data.Common;
 using Microsoft.Data.SqlClient;
 using Payments.Api.Ledger;
 
@@ -8,15 +9,26 @@ namespace Payments.Api.IngestDeadLetter;
 /// Durable SQL DLQ for malformed ingest frames. Writes are explicit and throws on failure so
 /// unprocessable claims are never silently dropped.
 /// </summary>
-public sealed class SqlIngestDeadLetterStore(SqlConnectionFactory factory) : IIngestDeadLetterStore
+public sealed class SqlIngestDeadLetterStore : IIngestDeadLetterStore
 {
+    private readonly Func<DbConnection> _connectionFactory;
+
+    public SqlIngestDeadLetterStore(SqlConnectionFactory factory)
+        : this(() => factory.Create())
+    {
+    }
+
+    public SqlIngestDeadLetterStore(Func<DbConnection> connectionFactory)
+    {
+        _connectionFactory = connectionFactory;
+    }
     public async Task<IngestDeadLetterFrame> SaveAsync(IngestDeadLetterFrame frame, CancellationToken ct)
     {
         ArgumentNullException.ThrowIfNull(frame);
 
-        await using SqlConnection conn = factory.Create();
+        await using DbConnection conn = _connectionFactory();
         await conn.OpenAsync(ct).ConfigureAwait(false);
-        await using SqlCommand cmd = conn.CreateCommand();
+        await using DbCommand cmd = conn.CreateCommand();
         cmd.CommandText = """
             INSERT INTO dbo.IngestDeadLetterFrames
                 (DeadLetterId, TenantId, TraceId, FailureReason, ExceptionType, ErrorMessage,
@@ -27,21 +39,21 @@ public sealed class SqlIngestDeadLetterStore(SqlConnectionFactory factory) : IIn
                  @ByteLength, @Payload, @PayloadHash, @IsPayloadTruncated, @Status, @QuarantinedAtUtc,
                  @ReplayedAtUtc, @ReplayTraceId, @ReplayCount);
             """;
-        cmd.Parameters.Add(new SqlParameter("@DeadLetterId", SqlDbType.UniqueIdentifier) { Value = frame.DeadLetterId });
-        cmd.Parameters.Add(new SqlParameter("@TenantId", SqlDbType.UniqueIdentifier) { Value = frame.TenantId });
-        cmd.Parameters.Add(new SqlParameter("@TraceId", SqlDbType.VarChar, 64) { Value = frame.TraceId });
-        cmd.Parameters.Add(new SqlParameter("@FailureReason", SqlDbType.NVarChar, 200) { Value = frame.FailureReason });
-        cmd.Parameters.Add(new SqlParameter("@ExceptionType", SqlDbType.NVarChar, 200) { Value = frame.ExceptionType ?? string.Empty });
-        cmd.Parameters.Add(new SqlParameter("@ErrorMessage", SqlDbType.NVarChar, 1000) { Value = (object?)frame.ErrorMessage ?? DBNull.Value });
-        cmd.Parameters.Add(new SqlParameter("@ByteLength", SqlDbType.BigInt) { Value = frame.ByteLength });
-        cmd.Parameters.Add(new SqlParameter("@Payload", SqlDbType.VarBinary, -1) { Value = frame.Payload });
-        cmd.Parameters.Add(new SqlParameter("@PayloadHash", SqlDbType.Char, 64) { Value = frame.PayloadHash });
-        cmd.Parameters.Add(new SqlParameter("@IsPayloadTruncated", SqlDbType.Bit) { Value = frame.IsPayloadTruncated });
-        cmd.Parameters.Add(new SqlParameter("@Status", SqlDbType.TinyInt) { Value = (byte)frame.Status });
-        cmd.Parameters.Add(new SqlParameter("@QuarantinedAtUtc", SqlDbType.DateTime2) { Scale = 3, Value = frame.QuarantinedAtUtc.UtcDateTime });
-        cmd.Parameters.Add(new SqlParameter("@ReplayedAtUtc", SqlDbType.DateTimeOffset) { Scale = 3, Value = (object?)frame.ReplayedAtUtc ?? DBNull.Value });
-        cmd.Parameters.Add(new SqlParameter("@ReplayTraceId", SqlDbType.NVarChar, 64) { Value = (object?)frame.ReplayTraceId ?? DBNull.Value });
-        cmd.Parameters.Add(new SqlParameter("@ReplayCount", SqlDbType.Int) { Value = frame.ReplayCount });
+        AddParameter(cmd, "@DeadLetterId", SqlDbType.UniqueIdentifier, frame.DeadLetterId);
+        AddParameter(cmd, "@TenantId", SqlDbType.UniqueIdentifier, frame.TenantId);
+        AddParameter(cmd, "@TraceId", SqlDbType.VarChar, frame.TraceId, 64);
+        AddParameter(cmd, "@FailureReason", SqlDbType.NVarChar, frame.FailureReason, 200);
+        AddParameter(cmd, "@ExceptionType", SqlDbType.NVarChar, frame.ExceptionType ?? string.Empty, 200);
+        AddParameter(cmd, "@ErrorMessage", SqlDbType.NVarChar, (object?)frame.ErrorMessage ?? DBNull.Value, 1000);
+        AddParameter(cmd, "@ByteLength", SqlDbType.BigInt, frame.ByteLength);
+        AddParameter(cmd, "@Payload", SqlDbType.VarBinary, frame.Payload);
+        AddParameter(cmd, "@PayloadHash", SqlDbType.Char, frame.PayloadHash, 64);
+        AddParameter(cmd, "@IsPayloadTruncated", SqlDbType.Bit, frame.IsPayloadTruncated);
+        AddParameter(cmd, "@Status", SqlDbType.TinyInt, (byte)frame.Status);
+        AddParameter(cmd, "@QuarantinedAtUtc", SqlDbType.DateTime2, frame.QuarantinedAtUtc.UtcDateTime, scale: 3);
+        AddParameter(cmd, "@ReplayedAtUtc", SqlDbType.DateTimeOffset, (object?)frame.ReplayedAtUtc ?? DBNull.Value, scale: 3);
+        AddParameter(cmd, "@ReplayTraceId", SqlDbType.NVarChar, (object?)frame.ReplayTraceId ?? DBNull.Value, 64);
+        AddParameter(cmd, "@ReplayCount", SqlDbType.Int, frame.ReplayCount);
 
         await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
         return frame;
@@ -49,9 +61,9 @@ public sealed class SqlIngestDeadLetterStore(SqlConnectionFactory factory) : IIn
 
     public IReadOnlyList<IngestDeadLetterFrame> Snapshot(Guid? tenantId = null)
     {
-        using SqlConnection conn = factory.Create();
+        using DbConnection conn = _connectionFactory();
         conn.Open();
-        using SqlCommand cmd = conn.CreateCommand();
+        using DbCommand cmd = conn.CreateCommand();
         cmd.CommandText = """
             SELECT DeadLetterId, TenantId, TraceId, FailureReason, ExceptionType, ErrorMessage,
                    ByteLength, Payload, PayloadHash, IsPayloadTruncated, Status, QuarantinedAtUtc,
@@ -60,10 +72,10 @@ public sealed class SqlIngestDeadLetterStore(SqlConnectionFactory factory) : IIn
             WHERE (@TenantId IS NULL OR TenantId = @TenantId)
             ORDER BY QuarantinedAtUtc DESC;
             """;
-        cmd.Parameters.Add(new SqlParameter("@TenantId", SqlDbType.UniqueIdentifier) { Value = (object?)tenantId ?? DBNull.Value });
+        AddParameter(cmd, "@TenantId", SqlDbType.UniqueIdentifier, (object?)tenantId ?? DBNull.Value);
 
         var list = new List<IngestDeadLetterFrame>();
-        using SqlDataReader reader = cmd.ExecuteReader();
+        using DbDataReader reader = cmd.ExecuteReader();
         while (reader.Read())
         {
             list.Add(ReadFrame(reader));
@@ -98,9 +110,9 @@ public sealed class SqlIngestDeadLetterStore(SqlConnectionFactory factory) : IIn
             return new IngestDlqReplayResult(IngestDlqReplayOutcome.InvalidPayload, frame, error ?? "Payload is invalid.");
         }
 
-        await using SqlConnection conn = factory.Create();
+        await using DbConnection conn = _connectionFactory();
         await conn.OpenAsync(ct).ConfigureAwait(false);
-        await using SqlCommand cmd = conn.CreateCommand();
+        await using DbCommand cmd = conn.CreateCommand();
         // Atomic optimistic concurrency: only one concurrent replayer can transition a quarantined row.
         cmd.CommandText = """
             UPDATE dbo.IngestDeadLetterFrames
@@ -112,12 +124,12 @@ public sealed class SqlIngestDeadLetterStore(SqlConnectionFactory factory) : IIn
               AND TenantId = @TenantId
               AND Status = @QuarantinedStatus;
             """;
-        cmd.Parameters.Add(new SqlParameter("@ReplayedStatus", SqlDbType.TinyInt) { Value = (byte)IngestDeadLetterStatus.Replayed });
-        cmd.Parameters.Add(new SqlParameter("@ReplayedAtUtc", SqlDbType.DateTimeOffset) { Scale = 3, Value = replayedAtUtc });
-        cmd.Parameters.Add(new SqlParameter("@ReplayTraceId", SqlDbType.NVarChar, 64) { Value = replayTraceId });
-        cmd.Parameters.Add(new SqlParameter("@DeadLetterId", SqlDbType.UniqueIdentifier) { Value = deadLetterId });
-        cmd.Parameters.Add(new SqlParameter("@TenantId", SqlDbType.UniqueIdentifier) { Value = tenantId });
-        cmd.Parameters.Add(new SqlParameter("@QuarantinedStatus", SqlDbType.TinyInt) { Value = (byte)IngestDeadLetterStatus.Quarantined });
+        AddParameter(cmd, "@ReplayedStatus", SqlDbType.TinyInt, (byte)IngestDeadLetterStatus.Replayed);
+        AddParameter(cmd, "@ReplayedAtUtc", SqlDbType.DateTimeOffset, replayedAtUtc, scale: 3);
+        AddParameter(cmd, "@ReplayTraceId", SqlDbType.NVarChar, replayTraceId, 64);
+        AddParameter(cmd, "@DeadLetterId", SqlDbType.UniqueIdentifier, deadLetterId);
+        AddParameter(cmd, "@TenantId", SqlDbType.UniqueIdentifier, tenantId);
+        AddParameter(cmd, "@QuarantinedStatus", SqlDbType.TinyInt, (byte)IngestDeadLetterStatus.Quarantined);
 
         int affected = await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
         IngestDeadLetterFrame? current = await GetByIdAsync(deadLetterId, ct).ConfigureAwait(false);
@@ -132,9 +144,9 @@ public sealed class SqlIngestDeadLetterStore(SqlConnectionFactory factory) : IIn
 
     private async Task<IngestDeadLetterFrame?> GetByIdAsync(Guid deadLetterId, CancellationToken ct)
     {
-        await using SqlConnection conn = factory.Create();
+        await using DbConnection conn = _connectionFactory();
         await conn.OpenAsync(ct).ConfigureAwait(false);
-        await using SqlCommand cmd = conn.CreateCommand();
+        await using DbCommand cmd = conn.CreateCommand();
         cmd.CommandText = """
             SELECT DeadLetterId, TenantId, TraceId, FailureReason, ExceptionType, ErrorMessage,
                    ByteLength, Payload, PayloadHash, IsPayloadTruncated, Status, QuarantinedAtUtc,
@@ -142,12 +154,12 @@ public sealed class SqlIngestDeadLetterStore(SqlConnectionFactory factory) : IIn
             FROM dbo.IngestDeadLetterFrames
             WHERE DeadLetterId = @DeadLetterId;
             """;
-        cmd.Parameters.Add(new SqlParameter("@DeadLetterId", SqlDbType.UniqueIdentifier) { Value = deadLetterId });
-        await using SqlDataReader reader = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
+        AddParameter(cmd, "@DeadLetterId", SqlDbType.UniqueIdentifier, deadLetterId);
+        await using var reader = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
         return await reader.ReadAsync(ct).ConfigureAwait(false) ? ReadFrame(reader) : null;
     }
 
-    private static IngestDeadLetterFrame ReadFrame(SqlDataReader reader)
+    private static IngestDeadLetterFrame ReadFrame(DbDataReader reader)
     {
         return new IngestDeadLetterFrame(
             DeadLetterId: reader.GetGuid(0),
@@ -162,8 +174,33 @@ public sealed class SqlIngestDeadLetterStore(SqlConnectionFactory factory) : IIn
             IsPayloadTruncated: reader.GetBoolean(9),
             Status: (IngestDeadLetterStatus)reader.GetByte(10),
             QuarantinedAtUtc: new DateTimeOffset(DateTime.SpecifyKind(reader.GetDateTime(11), DateTimeKind.Utc)),
-            ReplayedAtUtc: reader.IsDBNull(12) ? null : reader.GetDateTimeOffset(12),
+            ReplayedAtUtc: reader.IsDBNull(12) ? null : ReadDateTimeOffset(reader, 12),
             ReplayTraceId: reader.IsDBNull(13) ? null : reader.GetString(13),
             ReplayCount: reader.IsDBNull(14) ? 0 : reader.GetInt32(14));
+    }
+
+    private static DateTimeOffset ReadDateTimeOffset(DbDataReader reader, int ordinal)
+    {
+        object value = reader.GetValue(ordinal);
+        return value switch
+        {
+            DateTimeOffset dto => dto,
+            DateTime dt => new DateTimeOffset(DateTime.SpecifyKind(dt, DateTimeKind.Utc)),
+            _ => DateTimeOffset.Parse(value.ToString()!, System.Globalization.CultureInfo.InvariantCulture, System.Globalization.DateTimeStyles.RoundtripKind)
+        };
+    }
+
+    private static void AddParameter(DbCommand cmd, string name, SqlDbType type, object value, int? size = null, byte? scale = null)
+    {
+        DbParameter p = cmd.CreateParameter();
+        p.ParameterName = name;
+        p.Value = value;
+        if (p is SqlParameter sql)
+        {
+            sql.SqlDbType = type;
+            if (size.HasValue) sql.Size = size.Value;
+            if (scale.HasValue) sql.Scale = scale.Value;
+        }
+        cmd.Parameters.Add(p);
     }
 }

@@ -218,6 +218,31 @@ public sealed class ApiSurfaceTests
     }
 
     [Fact]
+    public async Task DemoEndpoints_SeedOutboxAndDlqReplay_ShouldWork_ForTenant()
+    {
+        await using var factory = new WebApplicationFactory<Program>();
+        using HttpClient client = factory.CreateClient();
+        client.DefaultRequestHeaders.Add(Payments.Api.Tenancy.TenantContextKeys.HeaderName, TestTenant.Default.ToString("D"));
+
+        HttpResponseMessage seed = await client.PostAsync("/api/demo/seed", content: null);
+        Assert.Equal(HttpStatusCode.OK, seed.StatusCode);
+
+        using var bad = new StringContent("{ not-json }\n", Encoding.UTF8, "application/x-ndjson");
+        await client.PostAsync("/api/claims/ingest-batch", bad);
+        using JsonDocument dlq = JsonDocument.Parse(await (await client.GetAsync("/api/demo/ingest-dlq")).Content.ReadAsStringAsync());
+        Guid deadLetterId = Assert.Single(dlq.RootElement.EnumerateArray()).GetProperty("deadLetterId").GetGuid();
+
+        HttpResponseMessage replayMissing = await client.PostAsJsonAsync($"/api/demo/ingest-dlq/{Guid.NewGuid()}/replay", new { correctedPayload = "{\"claimId\":\"00000000-0000-0000-0000-000000000001\",\"payerId\":\"11111111-1111-1111-1111-111111111111\",\"providerNpi\":\"1234567890\",\"amount\":1}" });
+        Assert.Equal(HttpStatusCode.NotFound, replayMissing.StatusCode);
+
+        HttpResponseMessage replayEmpty = await client.PostAsJsonAsync($"/api/demo/ingest-dlq/{deadLetterId}/replay", new { correctedPayload = "" });
+        Assert.Equal(HttpStatusCode.UnprocessableEntity, replayEmpty.StatusCode);
+
+        HttpResponseMessage outbox = await client.GetAsync("/api/demo/outbox");
+        Assert.Equal(HttpStatusCode.OK, outbox.StatusCode);
+    }
+
+    [Fact]
     public async Task TenantlessRequest_ShouldReturn400ProblemDetails()
     {
         await using var factory = new WebApplicationFactory<Program>();
@@ -276,4 +301,43 @@ public sealed class ApiSurfaceTests
         bool IsTransient);
 
     private sealed record BalanceDto(Guid PayerId, decimal AvailableBalance);
+
+    [Fact]
+    public async Task DemoEndpoints_SimulateStuckAndReconcile_ShouldWork()
+    {
+        await using var factory = new WebApplicationFactory<Program>();
+        using HttpClient client = factory.CreateClient();
+        client.DefaultRequestHeaders.Add(Payments.Api.Tenancy.TenantContextKeys.HeaderName, TestTenant.Default.ToString("D"));
+
+        await client.PostAsync("/api/demo/seed", content: null);
+        HttpResponseMessage stuck = await client.PostAsJsonAsync("/api/demo/simulate-stuck-reservation", new
+        {
+            amount = 250m,
+            providerNpi = "1234567890",
+            ageSeconds = 300,
+            clearinghouseStatus = "NotFound",
+            traceId = "demo-stuck"
+        });
+        Assert.Equal(HttpStatusCode.OK, stuck.StatusCode);
+
+        HttpResponseMessage reconcile = await client.PostAsync("/api/demo/reconciliation/run", content: null);
+        Assert.Equal(HttpStatusCode.OK, reconcile.StatusCode);
+        using JsonDocument recDoc = JsonDocument.Parse(await reconcile.Content.ReadAsStringAsync());
+        Assert.True(recDoc.RootElement.GetProperty("candidates").GetInt32() >= 1);
+    }
+
+    [Fact]
+    public async Task IngestDlq_Replay_TruncatedPayload_ShouldReturn422()
+    {
+        await using var factory = new WebApplicationFactory<Program>();
+        using HttpClient client = factory.CreateClient();
+        client.DefaultRequestHeaders.Add(Payments.Api.Tenancy.TenantContextKeys.HeaderName, TestTenant.Default.ToString("D"));
+
+        var store = (Payments.Api.IngestDeadLetter.IIngestDeadLetterStore)factory.Services.GetService(typeof(Payments.Api.IngestDeadLetter.IIngestDeadLetterStore))!;
+        var frame = Payments.Api.IngestDeadLetter.IngestDeadLetterFrameFactory.Create(TestTenant.Default, "t", "MalformedFrame", null, Encoding.UTF8.GetBytes(new string('x', 70000)), DateTimeOffset.UtcNow);
+        await store.SaveAsync(frame, CancellationToken.None);
+
+        HttpResponseMessage replay = await client.PostAsJsonAsync($"/api/demo/ingest-dlq/{frame.DeadLetterId}/replay", new { correctedPayload = "{}" });
+        Assert.Equal(HttpStatusCode.UnprocessableEntity, replay.StatusCode);
+    }
 }

@@ -39,7 +39,15 @@
 2. **Retrying a timeout (Idempotent replay):** The client resends the same `ClaimId`; our API looks up `(TenantId, ClaimId)` and hands back the *exact same* `SagaId` and settled outcome.
 3. **Checking status or reconciling (`GetSagaStatus` / `ReconcileStuckSagas`):** Engineers and background workers query by `SagaId` to inspect whether funds are held (`Reserved`), completed (`Settled`), or refunded (`Compensated`).
 
-### THE DEMO (Saga, Reconciliation, Tenancy)
+### THE DEMO (Saga, Reconciliation, Tenancy, Poison-Frame DLQ & Replay)
+
+This demo walks through the end-to-end payment safety story:
+
+- **Saga settlement & compensation:** happy-path settle, idempotent replay (same `ClaimId`), and deterministic compensation (NPI starting with `999`).
+- **Poison-frame DLQ quarantine:** malformed NDJSON is durably quarantined (not dropped), valid frames continue, and quarantined records are inspectable via `GET /api/demo/ingest-dlq`.
+- **Idempotent admin replay:** a quarantined frame can be repaired/replayed via `POST /api/demo/ingest-dlq/{deadLetterId}/replay` (optional `correctedPayload`), with idempotent `Quarantined -> Replayed` transition and no double re-ingest on repeated replay.
+- **Tenant isolation & operations:** per-tenant balances/sagas/DLQ visibility, status-driven reconciliation of stuck reservations, and edge controls (rate limiting / demo-route gating).
+
 
 #### What a macOS engineer needs installed
 
@@ -536,7 +544,7 @@ flowchart TD
     class DDL,SIM ref
 ```
 
-> Diagram reflects the runnable template: in-memory ledger and outbox, `SimulatedClearinghouseGateway` as the default ACH path (the HTTP gateway is used only when `Clearinghouse:BaseUrl` is configured), a leased/fenced outbox relay, and durable poison-frame DLQ quarantine. `sql/001_init_ledger_and_outbox.sql`, `sql/002_outbox_leasing_and_saga_metadata.sql`, and `sql/003_ingest_dead_letter_frames.sql` are reference DDL/migrations.
+> Diagram reflects the runnable template: in-memory ledger and outbox, `SimulatedClearinghouseGateway` as the default ACH path (the HTTP gateway is used only when `Clearinghouse:BaseUrl` is configured), a leased/fenced outbox relay, and durable poison-frame DLQ quarantine. `sql/001_init_ledger_and_outbox.sql`, `sql/002_outbox_leasing_and_saga_metadata.sql`, `sql/003_ingest_dead_letter_frames.sql`, and `sql/004_ingest_dlq_replay_metadata.sql` are reference DDL/migrations.
 
 * **Non-Blocking Batch Ingestion (`Features/IngestClaimBatch/ClaimStreamIngestor.cs`):** Streams raw NDJSON claim batches through `System.IO.Pipelines` (default `64 KB` / `32 KB` watermarks) into a bounded `Channel<T>` (`10,000`, `FullMode.Wait`). The resolved tenant is stamped onto every frame; request bodies cannot choose a tenant. `Utf8JsonReader` parses directly over the `ReadOnlySequence<byte>`: GUIDs and decimals never materialize as strings, while the provider NPI is materialized once per frame. Malformed frames are quarantined and counted (`rejected`) instead of failing the batch, and a final record without a trailing newline is still flushed.
 * **Saga Orchestration & Transactional Outbox (`Features/SettleClaim/SettleClaimHandler.cs` & `001_init_ledger_and_outbox.sql`):**
@@ -551,7 +559,7 @@ flowchart TD
 * **Anti-Thundering-Herd Resilience (`Program.cs`, `Shared/Tenancy/`, `Shared/Clearinghouse/`, `Features/SettleClaim/`):** A `PaymentIngressPolicy` token bucket partitioned by `TenantId` (`QueueLimit = 0`) sheds overload with `429 Too Many Requests`, a `problem+json` body and a cryptographically jittered `Retry-After` (1–5 s); the ACH client is wrapped in `AchClearinghouseGuard` (decorrelated-jitter exponential retries, `FailureRatio = 0.5` circuit breaker, 2 s per-attempt timeout); and concurrent retries for one `(TenantId, ClaimId)` are coalesced single-flight, so 50 duplicate posts produce exactly one clearinghouse call.
 * **Supply-Chain & Blast-Radius Gates (`Directory.Build.props`, `Directory.Packages.props`, `sql/001_init_ledger_and_outbox.sql`, `frontend/src/index.html`, `.github/workflows/security-scan.yml`, `.trivyignore.yaml`):** Central package management with committed `packages.lock.json` files and `--locked-mode` restores; `latest-recommended` analyzers plus pinned private `SecurityCodeScan` / `SonarAnalyzer` with warnings-as-errors; SHA-pinned Trivy filesystem/config scanning that fails only on `CRITICAL,HIGH`; least-privilege SQL RBAC (`GRANT EXECUTE` only, `DENY` direct table access); and a strict CSP meta tag that blocks third-party scripts and unauthorized data exfiltration. The only Trivy exception is `DS-0026` (`LOW`, Dockerfile `HEALTHCHECK`), documented in `.trivyignore.yaml`: the chiseled runtime image intentionally has no shell/`curl`/`wget`, and container health is checked externally by Compose/orchestrator probes.
 
-> **Reference Template Boundary:** `Payments.Api` is framework-first rather than dependency-free: the single runtime NuGet dependency is `Microsoft.Extensions.Http.Resilience` (ACH egress), while the ledger, outbox and clearinghouse simulator remain in-process so the runnable API needs no database or external service. Reference T-SQL DDL (`sql/001_init_ledger_and_outbox.sql`, `sql/002_outbox_leasing_and_saga_metadata.sql`, `sql/003_ingest_dead_letter_frames.sql`) is provided for production wiring. See [Section 4 of `docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md#4-template-scope-vs-production-hardening-roadmap) and [`docs/ROADMAP.md`](docs/ROADMAP.md) for the remaining hardening roadmap (SQL-backed outbox relay with `UPDLOCK/READPAST` leasing at production scale, authenticated DLQ replay workflows, and `Testcontainers.MsSql` / OpenTelemetry OTLP integration).
+> **Reference Template Boundary:** `Payments.Api` is framework-first rather than dependency-free: the single runtime NuGet dependency is `Microsoft.Extensions.Http.Resilience` (ACH egress), while the ledger, outbox and clearinghouse simulator remain in-process so the runnable API needs no database or external service. Reference T-SQL DDL (`sql/001_init_ledger_and_outbox.sql`, `sql/002_outbox_leasing_and_saga_metadata.sql`, `sql/003_ingest_dead_letter_frames.sql`, `sql/004_ingest_dlq_replay_metadata.sql`) is provided for production wiring. See [Section 4 of `docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md#4-template-scope-vs-production-hardening-roadmap) and [`docs/ROADMAP.md`](docs/ROADMAP.md) for the remaining hardening roadmap (SQL-backed outbox relay with `UPDLOCK/READPAST` leasing at production scale, authenticated DLQ replay workflows, and `Testcontainers.MsSql` / OpenTelemetry OTLP integration).
 
 ### Why Saga + Transactional Outbox Over Two-Phase Commit (2PC)?
 
