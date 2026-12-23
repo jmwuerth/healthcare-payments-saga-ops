@@ -141,9 +141,25 @@ cat /tmp/demo-response.json
 echo
 if [ "$DEMO_ENDPOINTS_ENABLED" = "true" ]; then
   echo "DLQ (quarantined frames):"
-  curl -s -H "$TENANT_HEADER" "$BASE_URL/api/demo/ingest-dlq" \
-    | python3 -c 'import json,sys,base64; rows=json.load(sys.stdin); print(f"  {len(rows)} frame(s)"); [print("  - {} reason={} bytes={} hash={} truncated={}".format(r["deadLetterId"],r["failureReason"],r["byteLength"],r["payloadHash"][:12],r["isPayloadTruncated"])) for r in rows[:3]]' \
+  curl -s -H "$TENANT_HEADER" "$BASE_URL/api/demo/ingest-dlq" > /tmp/demo-dlq.json
+  python3 -c 'import json; rows=json.load(open("/tmp/demo-dlq.json")); print(f"  {len(rows)} frame(s)"); [print("  - {} reason={} bytes={} hash={} truncated={} status={}".format(r["deadLetterId"],r["failureReason"],r["byteLength"],r["payloadHash"][:12],r["isPayloadTruncated"],r["status"])) for r in rows[:3]]' \
     2>/dev/null || echo "  (install python3 to summarise the ingest DLQ)"
+
+  DLQ_ID=$(python3 -c 'import json; rows=json.load(open("/tmp/demo-dlq.json")); print(rows[0]["deadLetterId"])' 2>/dev/null || true)
+  if [ -n "$DLQ_ID" ]; then
+    echo "Replay DLQ frame (corrected payload): $DLQ_ID"
+    CODE="$(curl -s -o /tmp/demo-dlq-replay.json -w '%{http_code}' -X POST "$BASE_URL/api/demo/ingest-dlq/$DLQ_ID/replay" \
+      -H 'Content-Type: application/json' -H "$TENANT_HEADER" \
+      -d "{\"correctedPayload\":\"{\\\"claimId\\\":\\\"$(new_uuid)\\\",\\\"payerId\\\":\\\"$PAYER_ID\\\",\\\"providerNpi\\\":\\\"1234567890\\\",\\\"amount\\\":10}\"}")"
+    echo "HTTP $CODE  $(cat /tmp/demo-dlq-replay.json)"
+    echo "Replay same frame again (idempotency check):"
+    CODE="$(curl -s -o /tmp/demo-dlq-replay-2.json -w '%{http_code}' -X POST "$BASE_URL/api/demo/ingest-dlq/$DLQ_ID/replay" \
+      -H 'Content-Type: application/json' -H "$TENANT_HEADER" -d '{}')"
+    echo "HTTP $CODE  $(cat /tmp/demo-dlq-replay-2.json)"
+    curl -s -H "$TENANT_HEADER" "$BASE_URL/api/demo/ingest-dlq" > /tmp/demo-dlq-after.json
+    python3 -c 'import json,os; rows=json.load(open("/tmp/demo-dlq-after.json")); d=os.environ.get("DLQ_ID"); row=next((r for r in rows if r["deadLetterId"]==d), None); print("  replayed status: {}".format(row["status"]) if row else "  replayed status: (not found)")' DLQ_ID="$DLQ_ID" \
+      2>/dev/null || true
+  fi
 else
   echo "DLQ inspection skipped (Development-only demo endpoint disabled)"
 fi

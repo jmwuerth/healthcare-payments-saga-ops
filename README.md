@@ -70,6 +70,10 @@ docker compose -f docker-compose.demo.yml exec sql /opt/mssql-tools18/bin/sqlcmd
   -S localhost -U sa -P "$MSSQL_SA_PASSWORD" -C -d Payments \
   -i /sql/003_ingest_dead_letter_frames.sql
 
+docker compose -f docker-compose.demo.yml exec sql /opt/mssql-tools18/bin/sqlcmd \
+  -S localhost -U sa -P "$MSSQL_SA_PASSWORD" -C -d Payments \
+  -i /sql/004_ingest_dlq_replay_metadata.sql
+
 # run the walkthrough through the edge (default http://localhost:8088)
 BASE_URL=http://localhost:8088 DEMO_ENDPOINTS_ENABLED=true scripts/demo.sh --no-start
 ```
@@ -109,6 +113,7 @@ services:
         /opt/mssql-tools/bin/sqlcmd -S sql,1433 -U sa -P "$$MSSQL_SA_PASSWORD" -b -d Payments -i /sql/001_init_ledger_and_outbox.sql
         /opt/mssql-tools/bin/sqlcmd -S sql,1433 -U sa -P "$$MSSQL_SA_PASSWORD" -b -d Payments -i /sql/002_outbox_leasing_and_saga_metadata.sql
         /opt/mssql-tools/bin/sqlcmd -S sql,1433 -U sa -P "$$MSSQL_SA_PASSWORD" -b -d Payments -i /sql/003_ingest_dead_letter_frames.sql
+        /opt/mssql-tools/bin/sqlcmd -S sql,1433 -U sa -P "$$MSSQL_SA_PASSWORD" -b -d Payments -i /sql/004_ingest_dlq_replay_metadata.sql
 ```
 
 Start with both files (the base compose still provides the API/NGINX services and the `MSSQL_SA_PASSWORD`/volume wiring):
@@ -151,8 +156,8 @@ You can override the target with `BASE_URL=...`, `PAYER_ID=...`, and `TENANT_ID=
 Malformed NDJSON ingest frames are no longer only counted in memory. `POST /api/claims/ingest-batch` durably quarantines poison frames before rejecting them, while valid frames continue to the bounded `Channel<T>` consumer.
 
 - **Durability:** Quarantined malformed frames persist to `dbo.IngestDeadLetterFrames` in SQL Server (`sql/003_ingest_dead_letter_frames.sql`) when `ConnectionStrings:PaymentsSql` is configured. The same contract is implemented by an in-memory parity store for tests and local no-SQL dev (`Persistence:UseInMemory` / default local mode), so unprocessable frames survive process restarts in SQL deployments instead of being dropped from memory.
-- **Forensics & Replay Readiness:** Each DLQ record captures the bounded raw payload (up to 64KB, with `IsPayloadTruncated`), a SHA-256 `PayloadHash` (computed over the original payload), `FailureReason`, `TraceId`, exception metadata, byte length, quarantine timestamp, and `Status` (`Quarantined`). This provides full auditability and prepares the schema for a future administrative replay workflow (`Quarantined` -> `Replayed`) while keeping sensitive raw payloads out of structured logs (logs include `DeadLetterId`, `TraceId`, reason, and byte length only).
-- **Tenant Isolation & Observability:** DLQ rows are tenant-scoped (`TenantId`) and protected by the existing `Security.TenantFilter` Row-Level Security (RLS) predicate in SQL. In Development, `/api/demo/ingest-dlq` (mirroring `/api/demo/outbox`) lists quarantined frames for the resolved tenant for inspection; production keeps demo endpoints disabled behind the edge profile.
+- **Forensics & Replay Readiness:** Each DLQ record captures the bounded raw payload (up to 64KB, with `IsPayloadTruncated`), a SHA-256 `PayloadHash` (computed over the original payload), `FailureReason`, `TraceId`, exception metadata, byte length, quarantine timestamp, and lifecycle status (`Quarantined` / `Replayed`) plus replay audit metadata (`ReplayedAtUtc`, `ReplayTraceId`, `ReplayCount`). This provides full auditability and supports administrative repair-on-replay while keeping sensitive raw payloads out of structured logs (logs include `DeadLetterId`, `ReplayTraceId`, outcome, and status only).
+- **Tenant Isolation & Observability:** DLQ rows are tenant-scoped (`TenantId`) and protected by the existing `Security.TenantFilter` Row-Level Security (RLS) predicate in SQL. In Development, `/api/demo/ingest-dlq` lists quarantined frames for the resolved tenant and `POST /api/demo/ingest-dlq/{deadLetterId}/replay` replays a frame (optional `{ "correctedPayload": "..." }` for repair). Replay is tenant-scoped (`404` for missing/cross-tenant), idempotent for already-replayed frames (`200` with `alreadyReplayed: true`; no re-ingest), rejects truncated payloads / still-invalid payloads with `422` (status remains `Quarantined`), and uses SQL optimistic concurrency (`Status='Quarantined'` guard) to prevent double replay. Production keeps demo endpoints disabled behind the edge profile.
 
 ## Manual / interactive option
 
