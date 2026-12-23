@@ -139,6 +139,14 @@ printf '{"claimId":"%s","payerId":"%s","providerNpi":"1234567890","amount":10}\n
       -H "$TENANT_HEADER" --data-binary @-
 cat /tmp/demo-response.json
 echo
+if [ "$DEMO_ENDPOINTS_ENABLED" = "true" ]; then
+  echo "DLQ (quarantined frames):"
+  curl -s -H "$TENANT_HEADER" "$BASE_URL/api/demo/ingest-dlq" \
+    | python3 -c 'import json,sys,base64; rows=json.load(sys.stdin); print(f"  {len(rows)} frame(s)"); [print("  - {} reason={} bytes={} hash={} truncated={}".format(r["deadLetterId"],r["failureReason"],r["byteLength"],r["payloadHash"][:12],r["isPayloadTruncated"])) for r in rows[:3]]' \
+    2>/dev/null || echo "  (install python3 to summarise the ingest DLQ)"
+else
+  echo "DLQ inspection skipped (Development-only demo endpoint disabled)"
+fi
 
 echo
 echo "== 5. Thundering herd: 150 concurrent requests =========================="

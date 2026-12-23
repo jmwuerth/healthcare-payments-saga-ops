@@ -5,6 +5,7 @@ using Microsoft.Extensions.Logging.Abstractions;
 using Payments.Api.Clearinghouse;
 using Payments.Api.Features.IngestClaimBatch;
 using Payments.Api.Features.SettleClaim;
+using Payments.Api.IngestDeadLetter;
 using Payments.Api.Ledger;
 using Payments.Api.Outbox;
 using Xunit;
@@ -64,7 +65,11 @@ public sealed class PaymentSagaAndPipelineTests
     public async Task PipelineIngestor_ShouldStreamAndParseNdjsonIntoBoundedChannel()
     {
         var channel = Channel.CreateBounded<ClaimPaymentCommand>(100);
-        var ingestor = new ClaimStreamIngestor(channel.Writer, NullLogger<ClaimStreamIngestor>.Instance);
+        var ingestor = new ClaimStreamIngestor(
+            channel.Writer,
+            new InMemoryIngestDeadLetterStore(),
+            TimeProvider.System,
+            NullLogger<ClaimStreamIngestor>.Instance);
 
         var ndjson = new StringBuilder()
             .AppendLine(System.Globalization.CultureInfo.InvariantCulture, $"{{\"claimId\":\"{Guid.NewGuid()}\",\"payerId\":\"{Guid.NewGuid()}\",\"providerNpi\":\"1234567890\",\"amount\":250.50}}")

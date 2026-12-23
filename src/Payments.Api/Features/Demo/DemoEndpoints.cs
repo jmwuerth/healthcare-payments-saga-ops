@@ -2,6 +2,7 @@ using System.Text.Json;
 using Payments.Api.Clearinghouse;
 using Payments.Api.Features.ReconcileStuckSagas;
 using Payments.Api.Features.SettleClaim;
+using Payments.Api.IngestDeadLetter;
 using Payments.Api.Ledger;
 using Payments.Api.Outbox;
 using Payments.Api.Tenancy;
@@ -40,6 +41,32 @@ public static class DemoEndpoints
             if (tenant is null) return Results.BadRequest(new { error = "Tenant context missing." });
 
             return Results.Ok(outbox.Snapshot(tenant.TenantId));
+        });
+
+        endpoints.MapGet("/api/demo/ingest-dlq", (
+            IIngestDeadLetterStore deadLetterStore,
+            ITenantContextAccessor tenantAccessor) =>
+        {
+            var tenant = tenantAccessor.Current;
+            if (tenant is null) return Results.BadRequest(new { error = "Tenant context missing." });
+
+            var frames = deadLetterStore.Snapshot(tenant.TenantId).Select(frame => new
+            {
+                frame.DeadLetterId,
+                frame.TenantId,
+                frame.TraceId,
+                frame.FailureReason,
+                frame.ExceptionType,
+                frame.ErrorMessage,
+                frame.ByteLength,
+                frame.PayloadHash,
+                frame.IsPayloadTruncated,
+                status = frame.Status.ToString(),
+                frame.QuarantinedAtUtc,
+                payloadBase64 = Convert.ToBase64String(frame.Payload)
+            });
+
+            return Results.Ok(frames);
         });
 
         // Deterministic reconciliation demo: create a stuck Reserved saga, then reconcile once.

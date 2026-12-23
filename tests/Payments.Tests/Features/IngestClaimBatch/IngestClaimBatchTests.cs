@@ -3,6 +3,7 @@ using System.Text;
 using System.Threading.Channels;
 using Microsoft.Extensions.Logging.Abstractions;
 using Payments.Api.Features.IngestClaimBatch;
+using Payments.Api.IngestDeadLetter;
 using Xunit;
 
 namespace Payments.Tests;
@@ -12,7 +13,7 @@ public sealed class ClaimStreamIngestorTests
     [Fact]
     public async Task MalformedFrame_ShouldBeQuarantinedWhileValidFramesContinue()
     {
-        var ingestor = CreateIngestor(out ChannelReader<ClaimPaymentCommand> reader);
+        var ingestor = CreateIngestor(out ChannelReader<ClaimPaymentCommand> reader, out InMemoryIngestDeadLetterStore dlq);
         string ndjson = string.Join(
             '\n',
             Frame(Guid.NewGuid()),
@@ -26,12 +27,19 @@ public sealed class ClaimStreamIngestorTests
         Assert.True(reader.TryRead(out _));
         Assert.True(reader.TryRead(out _));
         Assert.False(reader.TryRead(out _));
+
+        IngestDeadLetterFrame frame = Assert.Single(dlq.Snapshot(TestTenant.Default));
+        Assert.Equal("MalformedFrame", frame.FailureReason);
+        Assert.Equal(TestTenant.Default, frame.TenantId);
+        Assert.False(string.IsNullOrWhiteSpace(frame.TraceId));
+        Assert.Equal(IngestDeadLetterStatus.Quarantined, frame.Status);
+        Assert.Equal("{ this is not json", Encoding.UTF8.GetString(frame.Payload));
     }
 
     [Fact]
     public async Task FinalFrameWithoutTrailingNewline_ShouldStillBeQueued()
     {
-        var ingestor = CreateIngestor(out ChannelReader<ClaimPaymentCommand> reader);
+        var ingestor = CreateIngestor(out ChannelReader<ClaimPaymentCommand> reader, out _);
         string ndjson = Frame(Guid.NewGuid());
 
         IngestResult result = await IngestAsync(ingestor, ndjson);
@@ -45,7 +53,7 @@ public sealed class ClaimStreamIngestorTests
     [Fact]
     public async Task CrLfTerminatedFrames_ShouldParseWithoutLeakingCarriageReturn()
     {
-        var ingestor = CreateIngestor(out ChannelReader<ClaimPaymentCommand> reader);
+        var ingestor = CreateIngestor(out ChannelReader<ClaimPaymentCommand> reader, out _);
         string ndjson = Frame(Guid.NewGuid()) + "\r\n" + Frame(Guid.NewGuid()) + "\r\n";
 
         IngestResult result = await IngestAsync(ingestor, ndjson);
@@ -59,7 +67,7 @@ public sealed class ClaimStreamIngestorTests
     [Fact]
     public async Task FrameWithoutClaimId_ShouldBeRejected()
     {
-        var ingestor = CreateIngestor(out _);
+        var ingestor = CreateIngestor(out _, out InMemoryIngestDeadLetterStore dlq);
         string ndjson =
             "{\"payerId\":\"11111111-1111-1111-1111-111111111111\",\"providerNpi\":\"1234567890\",\"amount\":100}\n";
 
@@ -67,12 +75,14 @@ public sealed class ClaimStreamIngestorTests
 
         Assert.Equal(0, result.Queued);
         Assert.Equal(1, result.Rejected);
+        IngestDeadLetterFrame frame = Assert.Single(dlq.Snapshot(TestTenant.Default));
+        Assert.Equal("MissingClaimId", frame.FailureReason);
     }
 
     [Fact]
     public async Task InvalidGuid_ShouldBeQuarantinedInsteadOfFailingTheBatch()
     {
-        var ingestor = CreateIngestor(out ChannelReader<ClaimPaymentCommand> reader);
+        var ingestor = CreateIngestor(out ChannelReader<ClaimPaymentCommand> reader, out InMemoryIngestDeadLetterStore dlq);
         string ndjson =
             "{\"claimId\":\"not-a-guid\",\"payerId\":\"11111111-1111-1111-1111-111111111111\",\"providerNpi\":\"1234567890\",\"amount\":100}\n"
             + Frame(Guid.NewGuid()) + "\n";
@@ -82,13 +92,50 @@ public sealed class ClaimStreamIngestorTests
         Assert.Equal(1, result.Queued);
         Assert.Equal(1, result.Rejected);
         Assert.True(reader.TryRead(out _));
+        Assert.Single(dlq.Snapshot(TestTenant.Default));
     }
 
-    private static ClaimStreamIngestor CreateIngestor(out ChannelReader<ClaimPaymentCommand> reader)
+    [Fact]
+    public async Task OversizedPayload_ShouldBeTruncatedButHashedByOriginalContent()
+    {
+        var ingestor = CreateIngestor(out _, out InMemoryIngestDeadLetterStore dlq);
+        string oversized = new string('x', (64 * 1024) + 128);
+
+        IngestResult result = await IngestAsync(ingestor, oversized + "\n");
+
+        Assert.Equal(0, result.Queued);
+        Assert.Equal(1, result.Rejected);
+        IngestDeadLetterFrame frame = Assert.Single(dlq.Snapshot(TestTenant.Default));
+        Assert.True(frame.IsPayloadTruncated);
+        Assert.Equal((64 * 1024) + 128, frame.ByteLength);
+        Assert.Equal(64 * 1024, frame.Payload.Length);
+        Assert.Equal(Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(Encoding.UTF8.GetBytes(oversized))), frame.PayloadHash);
+    }
+
+    [Fact]
+    public async Task DlqPersistFailure_ShouldSurface_AndNotReportFrameAsQuarantined()
+    {
+        var channel = Channel.CreateBounded<ClaimPaymentCommand>(100);
+        var ingestor = new ClaimStreamIngestor(channel.Writer, new ThrowingDeadLetterStore(), TimeProvider.System, NullLogger<ClaimStreamIngestor>.Instance);
+        await using var stream = new MemoryStream(Encoding.UTF8.GetBytes("{bad json}\n"));
+
+        await Assert.ThrowsAsync<InvalidOperationException>(() => ingestor.IngestStreamAsync(stream, TestTenant.Default, CancellationToken.None));
+        Assert.False(channel.Reader.TryRead(out _));
+    }
+
+    private static ClaimStreamIngestor CreateIngestor(out ChannelReader<ClaimPaymentCommand> reader, out InMemoryIngestDeadLetterStore dlq)
     {
         var channel = Channel.CreateBounded<ClaimPaymentCommand>(100);
         reader = channel.Reader;
-        return new ClaimStreamIngestor(channel.Writer, NullLogger<ClaimStreamIngestor>.Instance);
+        dlq = new InMemoryIngestDeadLetterStore();
+        return new ClaimStreamIngestor(channel.Writer, dlq, TimeProvider.System, NullLogger<ClaimStreamIngestor>.Instance);
+    }
+
+    private sealed class ThrowingDeadLetterStore : IIngestDeadLetterStore
+    {
+        public Task<IngestDeadLetterFrame> SaveAsync(IngestDeadLetterFrame frame, CancellationToken ct) =>
+            throw new InvalidOperationException("DLQ unavailable");
+        public IReadOnlyList<IngestDeadLetterFrame> Snapshot(Guid? tenantId = null) => [];
     }
 
     private static async Task<IngestResult> IngestAsync(ClaimStreamIngestor ingestor, string ndjson)

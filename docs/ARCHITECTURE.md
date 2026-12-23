@@ -103,7 +103,7 @@ flowchart LR
     A[HTTP Request Body Stream] -->|FillPipeAsync| B[System.IO.Pipelines<br/>64KB High / 32KB Low Watermark]
     B -->|ReadOnlySequence| C[Utf8JsonReader<br/>Span-First Parsing]
     C -->|Valid Frame| D[Bounded Channel&lt;T&gt;<br/>Capacity: 10,000 / Wait Mode]
-    C -->|Malformed JSON| E[Poison-Frame Quarantine<br/>Structured Warning Log]
+    C -->|Malformed JSON| E[Poison-Frame DLQ<br/>Persist + Structured Warning]
     D -->|ReadAllAsync| F[ClaimBatchConsumerWorker<br/>BackgroundService]
 ```
 
@@ -129,7 +129,7 @@ flowchart LR
 
 This repository is structured as a lightweight, self-contained reference template (requiring no external database, broker, or Docker daemon to build and run) for local concurrency, resilience, and idempotency testing.
 * **Current Reference Implementation:** Uses an in-memory ledger and deterministic clearinghouse simulator alongside `Microsoft.Extensions.Http.Resilience` (jittered retries, circuit breaker, timeouts), per-tenant edge rate limiting, tenant-composite idempotency/single-flight, reference T-SQL DDL (`sql/001_init_ledger_and_outbox.sql`) with optional RLS, non-blocking `System.IO.Pipelines` ingestion with per-frame poison quarantine, an in-memory leased/fenced outbox relay, a read model (`/api/payers/{id}/balance`, `/api/sagas/{id}`), and a real `ActivityListener` that produces W3C trace ids.
-* **Production Hardening Roadmap:** Details future enhancements including SQL-backed lease-based Outbox Relay workers (`UPDLOCK, READPAST, ROWLOCK`), durable poison-frame dead-letter storage, and `Testcontainers.MsSql` / OpenTelemetry OTLP integration.
+* **Production Hardening Roadmap:** Details future enhancements including SQL-backed lease-based Outbox Relay workers (`UPDLOCK, READPAST, ROWLOCK`) at production scale, authenticated DLQ replay workflows (`Quarantined -> Replayed`), and `Testcontainers.MsSql` / OpenTelemetry OTLP integration.
 
 ### Production-Ready Target Architecture (End-to-End Blueprint)
 
